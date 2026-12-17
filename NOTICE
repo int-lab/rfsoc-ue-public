@@ -1,0 +1,8 @@
+RFSoC UE
+Copyright 2026 Qiang Liu
+Author: Qiang Liu, University of Nebraska-Lincoln
+
+This product is licensed under the Apache License, Version 2.0 (file LICENSE), except for the parts listed in THIRD-PARTY-NOTICES.md.
+
+It contains changed files and binaries of OpenAirInterface v3.0.0 (Copyright of OpenAirInterface Authors), which are distributed under the Collaborative Standards
+Software License v1.0 (LICENSES/CSSL-1.0.txt). They have been changed by the RFSoC UE project. OpenAirInterface's own notices: LICENSES/OpenAirInterface-NOTICE.txt.

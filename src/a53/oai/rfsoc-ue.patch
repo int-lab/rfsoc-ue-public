@@ -1,0 +1,3044 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1,4 +1,5 @@
+ # SPDX-License-Identifier: LicenseRef-CSSL-1.0
++# Modified for RFSoC UE
+ 
+ cmake_minimum_required (VERSION 3.19)
+ project (OpenAirInterface LANGUAGES C CXX)
+@@ -1949,6 +1950,9 @@
+   ${OPENAIR_DIR}/executables/nr-uesoftmodem.c
+   ${OPENAIR_DIR}/executables/position_interface.c
+   ${OPENAIR_DIR}/executables/nr-ue.c
++  ${OPENAIR_DIR}/executables/ue_split.c
++  ${OPENAIR_DIR}/executables/ue_re.c
++  ${OPENAIR_DIR}/executables/ue_fab.c
+   ${OPENAIR_DIR}/executables/nr-ue-ru.c
+   ${OPENAIR1_DIR}/PHY/TOOLS/phy_scope_interface.c
+   ${NFAPI_USER_DIR}/nfapi.c
+@@ -1964,6 +1968,24 @@
+   -Wl,--end-group dl)
+ 
+ target_link_libraries(nr-uesoftmodem PRIVATE pthread m CONFIG_LIB rt nr_ue_phy_meas)
++# RFSoC UE: the software that drives the fabric (RFSOC_UE_SRC = the directory src/ of the rfsoc-ue repository)
++set(RFSOC_UE_SRC "" CACHE PATH "src/ of the rfsoc-ue repository")
++if(NOT EXISTS ${RFSOC_UE_SRC}/a53/glue/fabric/ue_fab.c)
++  message(FATAL_ERROR "set -DRFSOC_UE_SRC=<the directory src/ of the rfsoc-ue repository>")
++endif()
++set(RFSOC_UE_FABRIC ${RFSOC_UE_SRC}/a53/glue/fabric)
++set(RFSOC_UE_PUSCH ${RFSOC_UE_SRC}/a53/glue/pusch)
++target_sources(nr-uesoftmodem PRIVATE
++  ${RFSOC_UE_FABRIC}/ue_fab.c ${RFSOC_UE_FABRIC}/ue_fab_jobs.c ${RFSOC_UE_FABRIC}/u8_pack.c
++  ${RFSOC_UE_FABRIC}/u5_rect.c ${RFSOC_UE_FABRIC}/u7_jobc.c ${RFSOC_UE_FABRIC}/u5_jobc.c
++  ${RFSOC_UE_FABRIC}/ue_pdcch_job.c ${RFSOC_UE_FABRIC}/u8_fin_link.c
++  ${RFSOC_UE_FABRIC}/ue_pdcch_cmp.c ${RFSOC_UE_FABRIC}/ue_pdcch_auth.c ${RFSOC_UE_FABRIC}/ue_c6.c
++  ${RFSOC_UE_PUSCH}/fph_core.c ${RFSOC_UE_PUSCH}/fp_host.c ${RFSOC_UE_PUSCH}/fph_model.c
++  ${RFSOC_UE_PUSCH}/fph_drv.c ${RFSOC_UE_PUSCH}/fph_probe.c ${RFSOC_UE_PUSCH}/fph_derive.c
++  ${RFSOC_UE_PUSCH}/fph_tab.c ${RFSOC_UE_SRC}/r5/lib/r5c_pdcch.c)
++target_include_directories(nr-uesoftmodem PRIVATE ${RFSOC_UE_FABRIC} ${RFSOC_UE_PUSCH} ${RFSOC_UE_SRC}/r5/lib)
++# the glue counts the release and the re-establishment of RLC entities, then calls OAI's functions
++target_link_options(nr-uesoftmodem PRIVATE -Wl,--wrap=nr_rlc_release_entity -Wl,--wrap=nr_rlc_reestablish_entity)
+ target_link_libraries(nr-uesoftmodem PRIVATE ${T_LIB})
+ target_link_libraries(nr-uesoftmodem PRIVATE nr_nas lib_uicc usim_lib SECURITY)
+ target_link_libraries(nr-uesoftmodem PRIVATE asn1_nr_rrc_hdrs asn1_lte_rrc_hdrs)
+--- a/executables/nr-ue.c
++++ b/executables/nr-ue.c
+@@ -1,5 +1,6 @@
+ /*
+  * SPDX-License-Identifier: LicenseRef-CSSL-1.0
++ * Modified for RFSoC UE
+  */
+ 
+ #include "PHY/defs_nr_common.h"
+@@ -26,6 +27,9 @@
+ #include "PHY/MODULATION/nr_modulation.h"
+ #include "common/utils/time_manager/time_manager.h"
+ #include "log.h"
++#include "executables/ue_split.h"
++#include "executables/ue_re.h"
++#include "executables/ue_fab_hooks.h"
+ 
+ /*
+  *  NR SLOT PROCESSING SEQUENCE
+@@ -189,6 +193,622 @@
+   int rx_offset;
+ } syncData_t;
+ 
++/* 0 = OAI. */
++#include <math.h>
++void cfofix_synced(PHY_VARS_NR_UE *UE, uint64_t ul_carrier, uint64_t dl_carrier, int freq_offset);
++void cfofix_pbch(PHY_VARS_NR_UE *UE, double est_hz);
++#define CFOFIX_NMAX 400
++#define CFOFIX_SKIP 10 /* SSBs ignored after the sync and after every retune (200 ms at 20 ms: the daemon's mixer update) */
++static struct {
++  pthread_mutex_t mtx;
++  int mode; /* -1 = not read yet, 0 = OAI, 1 = on */
++  int n_avg, db_hz, big_hz;
++  int phase; /* 0 idle (OAI mode / before the first sync), 1 averaging, 2 checking a retune, 3 monitoring */
++  int session, raw, sync_app, applied, prev, skip, n;
++  double corr, med0;
++  uint64_t ul, dl;
++  double buf[CFOFIX_NMAX];
++  int w_n, m_wins; /* monitor: one window = n_avg SSBs; one line per 10 windows */
++  double w_sum, m_sum, m_sum2, m_min, m_max;
++  uint64_t m_n;
++} cfofix = {.mtx = PTHREAD_MUTEX_INITIALIZER, .mode = -1};
++
++static int cfofix_env_int(const char *name, int def, int lo, int hi)
++{
++  const char *e = getenv(name);
++  if (!e || !*e)
++    return def;
++  char *end;
++  long v = strtol(e, &end, 10);
++  if (*end || v < lo || v > hi) {
++    LOG_E(PHY, "[cfofix] %s=%s is not an integer in %d..%d: %d used\n", name, e, lo, hi, def);
++    return def;
++  }
++  return (int)v;
++}
++
++static void cfofix_init(void)
++{
++  if (cfofix.mode >= 0)
++    return;
++  const char *e = getenv("UE_CFOFIX");
++  int m = 1;
++  if (e && !strcmp(e, "0"))
++    m = 0;
++  else if (e && *e && strcmp(e, "1"))
++    LOG_E(PHY, "[cfofix] UE_CFOFIX=%s is neither 0 nor 1: on (the default)\n", e);
++  cfofix.n_avg = cfofix_env_int("UE_CFOFIX_N", 50, 10, CFOFIX_NMAX);
++  cfofix.db_hz = cfofix_env_int("UE_CFOFIX_DB_HZ", 10, 0, 1000);
++  cfofix.big_hz = cfofix_env_int("UE_CFOFIX_BIG_HZ", 200, 50, 100000);
++  cfofix.mode = m;
++  LOG_I(PHY,
++        "[cfofix] start-up CFO %s (UE_CFOFIX=%s; PBCH average over %d SSBs, dead band %d Hz, one-shot applied only if |est| >= %d Hz)\n",
++        m ? "from a PBCH average (one-shot sync estimate not applied)" : "as OAI (one-shot sync estimate applied)",
++        e ? e : "unset",
++        cfofix.n_avg,
++        cfofix.db_hz,
++        cfofix.big_hz);
++}
++
++static int cfofix_cmp(const void *a, const void *b)
++{
++  const double x = *(const double *)a, y = *(const double *)b;
++  return (x > y) - (x < y);
++}
++
++static double cfofix_median(const double *v, int n, double *mean, double *sd)
++{
++  double s[CFOFIX_NMAX], sum = 0, sum2 = 0;
++  for (int i = 0; i < n; i++) {
++    s[i] = v[i];
++    sum += v[i];
++    sum2 += v[i] * v[i];
++  }
++  qsort(s, n, sizeof(double), cfofix_cmp);
++  *mean = sum / n;
++  const double var = sum2 / n - *mean * *mean;
++  *sd = var > 0 ? sqrt(var) : 0;
++  return n & 1 ? s[n / 2] : 0.5 * (s[n / 2 - 1] + s[n / 2]);
++}
++
++/* UE_synch after a detected cell: replaces OAI's "UE->freq_offset = freq_offset - Doppler; if (!cont_fo_comp)
++   nrue_ru_set_freq(..., freq_offset)". freq_offset = the one-shot estimate, measured on samples received at the CURRENT tune. */
++void cfofix_synced(PHY_VARS_NR_UE *UE, uint64_t ul_carrier, uint64_t dl_carrier, int freq_offset)
++{
++  const int cont = get_nrUE_params()->cont_fo_comp;
++  pthread_mutex_lock(&cfofix.mtx);
++  cfofix_init();
++  if (cont || cfofix.mode == 0) { /* OAI as released */
++    cfofix.phase = 0;
++    pthread_mutex_unlock(&cfofix.mtx);
++    UE->freq_offset = freq_offset - UE->dl_Doppler_shift;
++    if (!cont)
++      nrue_ru_set_freq(UE, ul_carrier, dl_carrier, freq_offset);
++    LOG_I(PHY,
++          "[cfofix] sync: one-shot estimate %d Hz %s (%s)\n",
++          freq_offset,
++          cont ? "to OAI's continuous loop" : "applied (OAI)",
++          cont ? "--cont-fo-comp: cfofix inactive" : "UE_CFOFIX=0");
++    return;
++  }
++  const int base = (int)lround(UE->freq_offset + UE->dl_Doppler_shift); /* what the radio is tuned to now (0 at the first sync) */
++  const bool big = abs(freq_offset) >= cfofix.big_hz;
++  const int app = big ? base + freq_offset : base;
++  cfofix.session++;
++  cfofix.raw = freq_offset;
++  cfofix.sync_app = app;
++  cfofix.applied = app;
++  cfofix.prev = app;
++  cfofix.ul = ul_carrier;
++  cfofix.dl = dl_carrier;
++  cfofix.phase = 1;
++  cfofix.n = 0;
++  cfofix.skip = CFOFIX_SKIP;
++  cfofix.w_n = cfofix.m_wins = 0;
++  cfofix.w_sum = cfofix.m_sum = cfofix.m_sum2 = 0;
++  cfofix.m_n = 0;
++  UE->freq_offset = app - UE->dl_Doppler_shift;
++  const int s = cfofix.session, n = cfofix.n_avg, bh = cfofix.big_hz;
++  pthread_mutex_unlock(&cfofix.mtx);
++  nrue_ru_set_freq(UE, ul_carrier, dl_carrier, app); /* also the cell's carrier (OAI's "rerun with new cell parameters") */
++  LOG_I(PHY,
++        "[cfofix] sync %d: one-shot estimate %d Hz (one SSB) %s %d Hz; carrier offset applied %d Hz (before %d Hz); "
++        "PBCH average over %d SSBs next\n",
++        s,
++        freq_offset,
++        big ? "APPLIED: |est| >=" : "not applied: |est| <",
++        bh,
++        app,
++        base,
++        n);
++}
++
++/* pbch_processing, after a CRC-ok PBCH of the UE's SSB, without cont-fo-comp: est_hz = OAI's PBCH CFO estimate (residual
++   against the current tune) */
++void cfofix_pbch(PHY_VARS_NR_UE *UE, double est_hz)
++{
++  char msg[480];
++  msg[0] = 0;
++  bool tune = false;
++  int to = 0;
++  uint64_t ul = 0, dl = 0;
++  pthread_mutex_lock(&cfofix.mtx);
++  if (cfofix.mode != 1 || cfofix.phase == 0 || !isfinite(est_hz)) {
++    pthread_mutex_unlock(&cfofix.mtx);
++    return;
++  }
++  if (cfofix.skip > 0) {
++    cfofix.skip--;
++    pthread_mutex_unlock(&cfofix.mtx);
++    return;
++  }
++  const int base = (int)lround(UE->freq_offset + UE->dl_Doppler_shift);
++  if (cfofix.phase == 1 || cfofix.phase == 2) {
++    cfofix.buf[cfofix.n++] = est_hz;
++    if (cfofix.n >= cfofix.n_avg) {
++      double mean, sd;
++      const double med = cfofix_median(cfofix.buf, cfofix.n, &mean, &sd);
++      cfofix.n = 0;
++      if (cfofix.phase == 1) {
++        cfofix.med0 = med;
++        if (fabs(med) >= cfofix.db_hz) {
++          to = base + (int)lround(med);
++          tune = true;
++          cfofix.prev = base;
++          cfofix.corr = med;
++          cfofix.phase = 2;
++        } else {
++          to = base;
++          cfofix.phase = 3;
++        }
++        snprintf(msg,
++                 sizeof msg,
++                 "[cfofix] session %d: one-shot %d Hz, sync applied %d Hz; PBCH average over %d SSBs: median %.1f Hz (mean %.1f, sd %.1f); "
++                 "APPLIED %d Hz (%s, dead band %d Hz)",
++                 cfofix.session,
++                 cfofix.raw,
++                 cfofix.sync_app,
++                 cfofix.n_avg,
++                 med,
++                 mean,
++                 sd,
++                 to,
++                 tune ? "retune, checked next" : "kept",
++                 cfofix.db_hz);
++      } else { /* phase 2: the retune must have at least halved the residual */
++        const bool bad = fabs(med) >= cfofix.db_hz && fabs(med) > 0.5 * fabs(cfofix.corr);
++        if (bad) {
++          to = cfofix.prev;
++          tune = true;
++        } else {
++          to = base;
++        }
++        cfofix.phase = 3;
++        snprintf(msg,
++                 sizeof msg,
++                 "[cfofix] session %d: after the retune by %.1f Hz the PBCH residual is %.1f Hz (mean %.1f, sd %.1f): %s; APPLIED %d Hz",
++                 cfofix.session,
++                 cfofix.corr,
++                 med,
++                 mean,
++                 sd,
++                 bad ? "NOT reduced, REVERTED" : "kept",
++                 to);
++      }
++      if (tune) {
++        cfofix.applied = to;
++        cfofix.skip = CFOFIX_SKIP;
++        UE->freq_offset = to - UE->dl_Doppler_shift;
++        ul = cfofix.ul;
++        dl = cfofix.dl;
++      }
++    }
++  } else { /* phase 3: read-only residual monitor */
++    cfofix.w_sum += est_hz;
++    cfofix.m_sum += est_hz;
++    cfofix.m_sum2 += est_hz * est_hz;
++    cfofix.m_n++;
++    if (++cfofix.w_n >= cfofix.n_avg) {
++      const double w = cfofix.w_sum / cfofix.w_n;
++      if (cfofix.m_wins == 0 || w < cfofix.m_min)
++        cfofix.m_min = w;
++      if (cfofix.m_wins == 0 || w > cfofix.m_max)
++        cfofix.m_max = w;
++      cfofix.w_n = 0;
++      cfofix.w_sum = 0;
++      if (++cfofix.m_wins >= 10) {
++        const double mean = cfofix.m_sum / cfofix.m_n, var = cfofix.m_sum2 / cfofix.m_n - mean * mean;
++        snprintf(msg,
++                 sizeof msg,
++                 "[cfofix] residual (PBCH, %lu SSBs): mean %.1f Hz, sd %.1f, %d-SSB means %.1f..%.1f Hz; applied %d Hz (session %d, one-shot %d Hz)",
++                 (unsigned long)cfofix.m_n,
++                 mean,
++                 var > 0 ? sqrt(var) : 0.0,
++                 cfofix.n_avg,
++                 cfofix.m_min,
++                 cfofix.m_max,
++                 base,
++                 cfofix.session,
++                 cfofix.raw);
++        cfofix.m_wins = 0;
++        cfofix.m_sum = cfofix.m_sum2 = 0;
++        cfofix.m_n = 0;
++      }
++    }
++  }
++  pthread_mutex_unlock(&cfofix.mtx);
++  if (tune)
++    nrue_ru_set_freq(UE, ul, dl, to);
++  if (msg[0])
++    LOG_I(PHY, "%s\n", msg);
++}
++
++/* 0 = OAI. Caller: nr_ue_ssb_rsrp_measurements (the UE thread, or the sync thread at initial sync) */
++void plfix_gate(int frame, int slot, int ssb, int *rsrp_dBm, float *sinr_dB);
++int plfix_blank(int frame, int slot);
++void plfix_synced(void);
++#define PLFIX_NSSB 64
++#define PLFIX_GAP_FRAMES 16 /* > 160 ms without a measurement of that SSB: a new timeline (frames mod 1024) */
++#define PLFIX_WIN 3000 /* measurements per summary line (60 s at 20 ms) */
++#define PLFIX_LINES 30 /* hold lines per summary window at most */
++static struct {
++  pthread_mutex_t mtx;
++  int mode, k, n; /* -1 = not read yet */
++  struct {
++    int v, ref, run, last_frame;
++    float sinr;
++  } s[PLFIX_NSSB];
++  int blank_v, blank_frame, blank_slot; /* the last held measurement */
++  int w_n, w_hold, w_lines, w_min, w_max;
++  unsigned long n_meas, n_hold, n_conf, n_reset;
++} plfix = {.mtx = PTHREAD_MUTEX_INITIALIZER, .mode = -1};
++
++static int plfix_env_int(const char *name, int def, int lo, int hi, char *err, size_t errsz)
++{
++  const char *e = getenv(name);
++  if (!e || !*e)
++    return def;
++  char *end;
++  const long v = strtol(e, &end, 10);
++  if (*end || v < lo || v > hi) {
++    snprintf(err + strlen(err), errsz - strlen(err), "[plfix] %s=%s is not an integer in %d..%d: %d used\n", name, e, lo, hi, def);
++    return def;
++  }
++  return (int)v;
++}
++
++static void plfix_init(char *msg, size_t msz)
++{
++  if (plfix.mode >= 0)
++    return;
++  const char *e = getenv("UE_PLFIX");
++  int m = 1;
++  if (e && !strcmp(e, "0"))
++    m = 0;
++  else if (e && *e && strcmp(e, "1"))
++    snprintf(msg + strlen(msg), msz - strlen(msg), "[plfix] UE_PLFIX=%s is neither 0 nor 1: on (the default)\n", e);
++  plfix.k = plfix_env_int("UE_PLFIX_K", 6, 3, 60, msg, msz);
++  plfix.n = plfix_env_int("UE_PLFIX_N", 2, 1, 10, msg, msz);
++  plfix.mode = m;
++  if (m)
++    snprintf(msg + strlen(msg), msz - strlen(msg),
++             "[plfix] SS-RSRP blank gate ON (UE_PLFIX=%s): an own-SSB RSRP more than %d dB below the last accepted one is held "
++             "from the MAC (its pathloss keeps the last value); used once %d more SSBs are that low; the held SSB is also a "
++             "UE_TFIX timing hold\n",
++             e ? e : "unset", plfix.k, plfix.n);
++  else
++    snprintf(msg + strlen(msg), msz - strlen(msg), "[plfix] SS-RSRP blank gate OFF (UE_PLFIX=0): OAI's MAC gets every SSB's RSRP\n");
++}
++
++static void plfix_clear(void)
++{
++  for (int i = 0; i < PLFIX_NSSB; i++)
++    plfix.s[i].v = 0, plfix.s[i].run = 0, plfix.s[i].last_frame = -1;
++  plfix.blank_v = 0;
++  plfix.n_reset++;
++}
++
++static void plfix_log(char *msg) /* one LOG_I per line */
++{
++  for (char *l = msg, *nl; l && *l; l = nl) {
++    nl = strchr(l, '\n');
++    if (nl)
++      *nl++ = 0;
++    LOG_I(PHY, "%s\n", l);
++  }
++}
++
++void plfix_synced(void)
++{
++  char msg[1024] = "";
++  pthread_mutex_lock(&plfix.mtx);
++  plfix_init(msg, sizeof msg);
++  if (plfix.mode == 1)
++    plfix_clear();
++  pthread_mutex_unlock(&plfix.mtx);
++  plfix_log(msg);
++}
++
++/* *rsrp_dBm / *sinr_dB: in = this SSB's measurement, out = what OAI's MAC gets (the last accepted values on a hold) */
++void plfix_gate(int frame, int slot, int ssb, int *rsrp_dBm, float *sinr_dB)
++{
++  char msg[1024] = "";
++  pthread_mutex_lock(&plfix.mtx);
++  plfix_init(msg, sizeof msg);
++  if (plfix.mode != 1 || ssb < 0 || ssb >= PLFIX_NSSB) { /* OAI as released */
++    pthread_mutex_unlock(&plfix.mtx);
++    plfix_log(msg);
++    return;
++  }
++  const int x = *rsrp_dBm;
++  frame &= 1023;
++  __typeof__(plfix.s[0]) *s = &plfix.s[ssb];
++  if (s->v && s->last_frame >= 0 && ((frame - s->last_frame) & 1023) > PLFIX_GAP_FRAMES)
++    s->v = 0, s->run = 0, plfix.n_reset++;
++  s->last_frame = frame;
++  plfix.n_meas++;
++  if (!s->v || x >= s->ref - plfix.k) { /* OAI's value (a rise, a small step, or the first one) */
++    s->v = 1, s->ref = x, s->sinr = *sinr_dB, s->run = 0;
++  } else if (++s->run > plfix.n) { /* n more SSBs that low: a real drop */
++    if (plfix.w_lines < PLFIX_LINES)
++      plfix.w_lines++, snprintf(msg + strlen(msg), sizeof msg - strlen(msg),
++                                "[plfix] RSRP drop CONFIRMED: ssb %d %d dBm used (frame %d slot %d, %d measurements held, last accepted %d)\n",
++                                ssb, x, frame, slot, s->run - 1, s->ref);
++    plfix.n_conf++;
++    s->ref = x, s->sinr = *sinr_dB, s->run = 0;
++  } else { /* held: the MAC keeps the last accepted values */
++    plfix.n_hold++;
++    plfix.blank_v = 1, plfix.blank_frame = frame, plfix.blank_slot = slot;
++    if (plfix.w_hold == 0 || x < plfix.w_min)
++      plfix.w_min = x;
++    if (plfix.w_hold == 0 || x > plfix.w_max)
++      plfix.w_max = x;
++    plfix.w_hold++;
++    if (plfix.w_lines < PLFIX_LINES)
++      plfix.w_lines++, snprintf(msg + strlen(msg), sizeof msg - strlen(msg),
++                                "[plfix] hold: frame %d slot %d ssb %d SS-RSRP %d dBm < last accepted %d - %d: the MAC keeps %d (pending %d)\n",
++                                frame, slot, ssb, x, s->ref, plfix.k, s->ref, s->run);
++    *rsrp_dBm = s->ref;
++    *sinr_dB = s->sinr;
++  }
++  if (plfix.n_meas == 1) /* the first gated measurement of the process: proves the WEAK hook in nr_ue_measurements.c resolved */
++    snprintf(msg + strlen(msg), sizeof msg - strlen(msg), "[plfix] gate active: first SS-RSRP %d dBm (ssb %d, frame %d)\n", x, ssb, frame);
++  if (++plfix.w_n >= PLFIX_WIN) {
++    snprintf(msg + strlen(msg), sizeof msg - strlen(msg),
++             "[plfix] %d SSB measurements: held %d (SS-RSRP %d..%d dBm); total: measurements %lu, held %lu, confirmed drops %lu, resets %lu\n",
++             plfix.w_n, plfix.w_hold, plfix.w_hold ? plfix.w_min : 0, plfix.w_hold ? plfix.w_max : 0, plfix.n_meas, plfix.n_hold,
++             plfix.n_conf, plfix.n_reset);
++    plfix.w_n = plfix.w_hold = plfix.w_lines = 0;
++  }
++  pthread_mutex_unlock(&plfix.mtx);
++  plfix_log(msg);
++}
++
++/* 1 = the SS-RSRP of the SSB measured in this frame / slot was held */
++int plfix_blank(int frame, int slot)
++{
++  pthread_mutex_lock(&plfix.mtx);
++  const int b = plfix.mode == 1 && plfix.blank_v && plfix.blank_frame == (frame & 1023) && plfix.blank_slot == slot;
++  pthread_mutex_unlock(&plfix.mtx);
++  return b;
++}
++
++/* 0 = OAI. */
++int tfix_gate(PHY_VARS_NR_UE *UE, int frame, int slot, int *max_pos, int max_val);
++void tfix_synced(void);
++#define TFIX_PMAX 64
++#define TFIX_GAP_FRAMES 16 /* > 160 ms without a decoded own PBCH: a new timeline (frames as OAI passes them: mod 256) */
++#define TFIX_WIN 3000 /* SSBs per summary line (60 s at 20 ms) */
++#define TFIX_LINES 120 /* hold lines per summary window at most */
++static struct {
++  pthread_mutex_t mtx;
++  int mode; /* -1 = not read yet, 0 = OAI, 1 = on */
++  int k, n, hmax;
++  int ref, last_frame, pend_n, held_run;
++  int pend[TFIX_PMAX];
++  double pwr; /* running mean of max_val (accepted estimates), for the hold lines */
++  uint64_t n_meas, n_hold, n_conf, n_valve, n_reset;
++  uint64_t n_hold_pl;
++  int w_n, w_hold, w_min, w_max, w_lines;
++} tfix = {.mtx = PTHREAD_MUTEX_INITIALIZER, .mode = -1, .last_frame = -1};
++
++static int tfix_env_int(const char *name, int def, int lo, int hi, char *err, size_t errsz)
++{
++  const char *e = getenv(name);
++  if (!e || !*e)
++    return def;
++  char *end;
++  long v = strtol(e, &end, 10);
++  if (*end || v < lo || v > hi) {
++    snprintf(err + strlen(err), errsz - strlen(err), "[tfix] %s=%s is not an integer in %d..%d: %d used\n", name, e, lo, hi, def);
++    return def;
++  }
++  return (int)v;
++}
++
++static void tfix_init(char *msg, size_t msz) /* msg gets the lines to log */
++{
++  if (tfix.mode >= 0)
++    return;
++  const char *e = getenv("UE_TFIX");
++  int m = 1;
++  if (e && !strcmp(e, "0"))
++    m = 0;
++  else if (e && *e && strcmp(e, "1"))
++    snprintf(msg + strlen(msg), msz - strlen(msg), "[tfix] UE_TFIX=%s is neither 0 nor 1: on (the default)\n", e);
++  tfix.k = tfix_env_int("UE_TFIX_K", 10, 3, 100, msg, msz);
++  tfix.n = tfix_env_int("UE_TFIX_N", 2, 1, 10, msg, msz);
++  tfix.hmax = tfix_env_int("UE_TFIX_H", 25, tfix.n + 1, TFIX_PMAX, msg, msz);
++  tfix.mode = m;
++  if (m)
++    snprintf(msg + strlen(msg),
++             msz - strlen(msg),
++             "[tfix] DL timing outlier gate ON (UE_TFIX=%s): a PBCH timing estimate outside [min(0,last), max(0,last)] +- %d "
++             "samples is held; used once %d more SSBs confirm it (median), or after %d held SSBs in a row\n",
++             e ? e : "unset",
++             tfix.k,
++             tfix.n,
++             tfix.hmax);
++  else
++    snprintf(msg + strlen(msg), msz - strlen(msg), "[tfix] DL timing outlier gate OFF (UE_TFIX=0): OAI's timing loop unchanged\n");
++}
++
++static void tfix_clear(void)
++{
++  tfix.ref = 0;
++  tfix.pend_n = 0;
++  tfix.held_run = 0;
++  tfix.last_frame = -1;
++  tfix.n_reset++;
++}
++
++static void tfix_log(char *msg) /* one LOG_I per line */
++{
++  for (char *l = msg, *nl; l && *l; l = nl) {
++    nl = strchr(l, '\n');
++    if (nl)
++      *nl++ = 0;
++    LOG_I(PHY, "%s\n", l);
++  }
++}
++
++static int tfix_cmp(const void *a, const void *b)
++{
++  const int x = *(const int *)a, y = *(const int *)b;
++  return (x > y) - (x < y);
++}
++
++void tfix_synced(void)
++{
++  char msg[1024] = "";
++  pthread_mutex_lock(&tfix.mtx);
++  tfix_init(msg, sizeof msg);
++  if (tfix.mode == 1)
++    tfix_clear();
++  pthread_mutex_unlock(&tfix.mtx);
++  tfix_log(msg);
++}
++
++/* 1 = use *max_pos (possibly replaced by a confirmed median), 0 = hold (OAI's loop not touched, no window move) */
++int tfix_gate(PHY_VARS_NR_UE *UE, int frame, int slot, int *max_pos, int max_val)
++{
++  (void)UE;
++  char msg[1024] = "";
++  int use = 1;
++  pthread_mutex_lock(&tfix.mtx);
++  tfix_init(msg, sizeof msg);
++  if (tfix.mode != 1) { /* OAI as released */
++    pthread_mutex_unlock(&tfix.mtx);
++    tfix_log(msg);
++    return 1;
++  }
++  const int x = *max_pos;
++  const int pl_blank = plfix_blank(frame, slot);
++  frame &= 255;
++  if (tfix.last_frame >= 0 && ((frame - tfix.last_frame) & 255) > TFIX_GAP_FRAMES)
++    tfix_clear();
++  tfix.last_frame = frame;
++  tfix.n_meas++;
++  if (pl_blank) {
++    tfix.n_hold++, tfix.n_hold_pl++;
++    if (tfix.w_lines < TFIX_LINES)
++      tfix.w_lines++, snprintf(msg + strlen(msg), sizeof msg - strlen(msg),
++                               "[tfix] hold: frame%%256 %d slot %d max_pos %d: its SS-RSRP was held by plfix (one rule)\n", frame, slot, x);
++    pthread_mutex_unlock(&tfix.mtx);
++    tfix_log(msg);
++    return 0;
++  }
++  const int lo = (tfix.ref < 0 ? tfix.ref : 0) - tfix.k, hi = (tfix.ref > 0 ? tfix.ref : 0) + tfix.k;
++  if (x >= lo && x <= hi) { /* inside: OAI's loop as released; a pending suspect was a single-SSB outlier */
++    tfix.pend_n = 0;
++    tfix.held_run = 0;
++    tfix.ref = x;
++    tfix.pwr = tfix.pwr > 0 ? 0.95 * tfix.pwr + 0.05 * max_val : max_val;
++  } else {
++    if (tfix.pend_n == TFIX_PMAX) {
++      memmove(tfix.pend, tfix.pend + 1, sizeof(int) * (TFIX_PMAX - 1));
++      tfix.pend_n--;
++    }
++    tfix.pend[tfix.pend_n++] = x;
++    tfix.held_run++;
++    const int m = tfix.n + 1;
++    int conf = 0, med = 0;
++    if (tfix.pend_n >= m) {
++      int s[TFIX_PMAX];
++      memcpy(s, tfix.pend + tfix.pend_n - m, sizeof(int) * m);
++      qsort(s, m, sizeof(int), tfix_cmp);
++      med = s[(m - 1) / 2];
++      if ((s[0] > 0 || s[m - 1] < 0) && s[m - 1] - s[0] <= 2 * tfix.k)
++        conf = 1; /* a real timing step: m consecutive estimates agree */
++      else if (tfix.held_run >= tfix.hmax)
++        conf = 2; /* valve */
++    }
++    if (conf) {
++      if (tfix.w_lines < TFIX_LINES)
++        tfix.w_lines++, snprintf(msg + strlen(msg),
++               sizeof msg - strlen(msg),
++               "[tfix] timing step %s: max_pos %d used (frame%%256 %d slot %d, last %d estimates held, range was %d..%d)\n",
++               conf == 1 ? "CONFIRMED" : "VALVE (not confirmed, median used)",
++               med,
++               frame,
++               slot,
++               tfix.held_run,
++               lo,
++               hi);
++      if (conf == 1)
++        tfix.n_conf++;
++      else
++        tfix.n_valve++;
++      *max_pos = med;
++      tfix.ref = med;
++      tfix.pend_n = 0;
++      tfix.held_run = 0;
++    } else {
++      use = 0;
++      tfix.n_hold++;
++      if (tfix.w_hold == 0 || x < tfix.w_min)
++        tfix.w_min = x;
++      if (tfix.w_hold == 0 || x > tfix.w_max)
++        tfix.w_max = x;
++      tfix.w_hold++;
++      if (tfix.w_lines < TFIX_LINES) {
++        tfix.w_lines++;
++        snprintf(msg + strlen(msg),
++                 sizeof msg - strlen(msg),
++                 "[tfix] hold: frame%%256 %d slot %d max_pos %d outside %d..%d, power %.0f %% of the mean, pending %d\n",
++                 frame,
++                 slot,
++                 x,
++                 lo,
++                 hi,
++                 tfix.pwr > 0 ? 100.0 * max_val / tfix.pwr : 0.0,
++                 tfix.pend_n);
++      }
++    }
++  }
++  if (tfix.n_meas == 1)
++    snprintf(msg + strlen(msg), sizeof msg - strlen(msg), "[tfix] gate active: first PBCH timing estimate %d (frame%%256 %d)\n", x, frame);
++  if (++tfix.w_n >= TFIX_WIN) {
++    snprintf(msg + strlen(msg),
++             sizeof msg - strlen(msg),
++             "[tfix] %d SSBs: held %d (max_pos %d..%d); total: SSBs %lu, held %lu (plfix %lu), confirmed steps %lu, valve %lu, resets %lu\n",
++             tfix.w_n,
++             tfix.w_hold,
++             tfix.w_hold ? tfix.w_min : 0,
++             tfix.w_hold ? tfix.w_max : 0,
++             (unsigned long)tfix.n_meas,
++             (unsigned long)tfix.n_hold,
++             (unsigned long)tfix.n_hold_pl,
++             (unsigned long)tfix.n_conf,
++             (unsigned long)tfix.n_valve,
++             (unsigned long)tfix.n_reset);
++    tfix.w_n = tfix.w_hold = tfix.w_lines = 0;
++  }
++  pthread_mutex_unlock(&tfix.mtx);
++  tfix_log(msg);
++  return use;
++}
++
+ static void UE_synch(void *arg) {
+   syncData_t *syncD = (syncData_t *)arg;
+   PHY_VARS_NR_UE *UE = syncD->UE;
+@@ -222,17 +842,15 @@
+         ((ret.rx_offset * 2) / fp->samples_per_subframe * fp->slots_per_subframe)
+         + round((float)((ret.rx_offset * 2) % fp->samples_per_subframe) / fp->samples_per_slot0);
+ 
+-    UE->freq_offset = freq_offset - UE->dl_Doppler_shift;
+-    if (!get_nrUE_params()->cont_fo_comp) {
+-      // rerun with new cell parameters and frequency-offset
+-      nrue_ru_set_freq(UE, ul_carrier, dl_carrier, freq_offset);
+-    }
++    cfofix_synced(UE, ul_carrier, dl_carrier, freq_offset);
+ 
+     if (get_nrUE_params()->agc) {
+       nrue_ru_adjust_rx_gain(UE, UE->adjust_rxgain);
+     }
+ 
+     LOG_I(PHY, "Got synch: hw_slot_offset %d, carrier off %d Hz\n", hw_slot_offset, freq_offset);
++    tfix_synced();
++    plfix_synced();
+ 
+     UE->is_synchronized = 1;
+   } else {
+@@ -290,6 +908,7 @@
+   int writeBlockSize = rxtxD->writeBlockSize;
+   if (writeBlockSize == 0)
+     return;
++  const int fab_p11 = ue_fab_m() && ue_fab_p11(rxtxD->proc.frame_tx, rxtxD->proc.nr_slot_tx);
+ 
+   PHY_VARS_NR_UE *UE = rxtxD->UE;
+   const fapi_nr_config_request_t *cfg = &UE->nrUE_config;
+@@ -327,6 +946,9 @@
+     }
+   }
+ 
++  if (fab_p11)
++    flags = TX_BURST_INVALID;
++
+   if (!IS_SOFTMODEM_RFSIM) {
+     uint64_t deadline_us = rxtxD->absolute_deadline_us;
+     struct timespec current_time;
+@@ -335,6 +957,8 @@
+     }
+     uint64_t current_time_us = current_time.tv_sec * 1e6 + current_time.tv_nsec / 1e3;
+     if (current_time_us > deadline_us) {
++      if (ue_fab_m())
++        ue_fab_txdl_miss(proc->frame_tx, proc->nr_slot_tx);
+       static unsigned int deadline_warning_rate_limit = 0;
+       if (deadline_warning_rate_limit % 1000 == 0) {
+         LOG_W(PHY,
+@@ -352,8 +976,14 @@
+   openair0_timestamp_t writeTimestamp = proc->timestamp_tx;
+   // if writeBlockSize gets longer that slot size, fill with dummy
+   const int maxWriteBlockSize = get_samples_per_slot(proc->nr_slot_tx, fp);
++  /* this slot's grid was parked for the board (RE mode): announce the writes; order, lengths, flags and the
++    mixed-slot skip stay OAI's */
++  const bool re_parked = ue_re_tx_parked && ue_re_tx_parked(proc->frame_tx, slot);
++  int re_off = 0;
+   while (writeBlockSize > maxWriteBlockSize) {
+     const int dummyBlockSize = min(writeBlockSize - maxWriteBlockSize, maxWriteBlockSize);
++    if (re_parked)
++      ue_re_tx_note(writeTimestamp, dummyBlockSize, 1, proc->frame_tx, slot, 0);
+     int tmp = nrue_ru_write_reorder(UE, writeTimestamp, (void **)txp, dummyBlockSize, fp->nb_antennas_tx, flags);
+     AssertFatal(tmp == dummyBlockSize, "write samples to reorder function failed %d", tmp);
+ 
+@@ -370,12 +1000,15 @@
+ 
+     writeTimestamp += num_zero_samples;
+     writeBlockSize -= num_zero_samples;
++    re_off = num_zero_samples;
+     for (int ant = 0; ant < fp->nb_antennas_tx; ant++)
+       txp[ant] += num_zero_samples;
+   }
++  if (re_parked)
++    ue_re_tx_note(writeTimestamp, writeBlockSize, 2, proc->frame_tx, slot, re_off);
+ 
+   // pre-compensate UL frequency offset
+-  if (flags != TX_BURST_INVALID && get_nrUE_params()->cont_fo_comp) {
++  if (flags != TX_BURST_INVALID && get_nrUE_params()->cont_fo_comp && !(ue_re_m() & 8)) {
+     double ul_freq_offset = -UE->freq_offset * ((double)fp->ul_CarrierFreq / (double)fp->dl_CarrierFreq);
+     if (get_nrUE_params()->cont_fo_comp == 2) // different from LO frequency error compensation, Doppler UL pre-compensation has to be negative
+       ul_freq_offset = -ul_freq_offset;
+@@ -402,6 +1035,8 @@
+   PHY_VARS_NR_UE *UE = rxtxD->UE;
+   nr_phy_data_tx_t phy_data = {0};
+   bool sl_tx_action = false;
++  if (ue_fab_m())
++    ue_fab_txs(proc->frame_tx, proc->nr_slot_tx);
+ 
+   if (UE->if_inst)
+     UE->if_inst->slot_indication(UE->Mod_id, true);
+@@ -492,7 +1127,24 @@
+     const fapi_nr_ue_carrier_config_t *cfg = &config->carrier_config;
+     uint64_t dl_CarrierFreq = get_carrier_frequency(fp->N_RB_DL, fp->numerology_index, cfg->dl_frequency);
+     uint64_t ul_CarrierFreq = get_carrier_frequency(fp->N_RB_UL, fp->numerology_index, cfg->uplink_frequency);
+-    if (dl_CarrierFreq != fp->dl_CarrierFreq || ul_CarrierFreq != fp->ul_CarrierFreq) {
++    /* before the first PHY CONFIG (no SIB1 yet, e.g. GO_TO_IDLE after T310 during the initial search) nrUE_config is all
++      zero. A point A of 0 kHz means "unknown" (FAPI range 450000..52600000 kHz), not a carrier: applying it moved
++      the search to 0 + BW/2 (49.14 MHz at 273 PRB) and the SSB to subcarrier 0 -> no cell ever again. Then keep
++      the current carrier and SSB location (the command-line / last camped cell), which is the TS 38.304
++      stored-information cell selection. */
++    const bool cell_cfg_known = UE->received_config_request && cfg->dl_frequency != 0 && cfg->uplink_frequency != 0;
++    if (!cell_cfg_known)
++      LOG_W(NR_PHY,
++            "[UE %d] SYNC REQ without a known cell configuration (config %s, dl_frequency=%u kHz, uplink_frequency=%u kHz): "
++            "keeping dl %lu Hz, ul %lu Hz, SSB start %d (rtfix)\n",
++            UE->Mod_id,
++            UE->received_config_request ? "received" : "none",
++            cfg->dl_frequency,
++            cfg->uplink_frequency,
++            fp->dl_CarrierFreq,
++            fp->ul_CarrierFreq,
++            fp->ssb_start_subcarrier);
++    if (cell_cfg_known && (dl_CarrierFreq != fp->dl_CarrierFreq || ul_CarrierFreq != fp->ul_CarrierFreq)) {
+       LOG_I(NR_PHY,
+             "[UE %d] SYNC REQ: RF frequency change: dl %lu->%lu Hz, ul %lu->%lu Hz (from dl_frequency=%u kHz, target_Nid_cell=%d)\n",
+             UE->Mod_id,
+@@ -513,7 +1165,7 @@
+                                                    config->ssb_table.ssb_subcarrier_offset,
+                                                    fp->freq_range);
+     // SSB location can change during for ex: handover on the target cell
+-    if (ssb_start_subcarrier != fp->ssb_start_subcarrier) {
++    if (cell_cfg_known && ssb_start_subcarrier != fp->ssb_start_subcarrier) {
+       fp->ssb_start_subcarrier = ssb_start_subcarrier;
+       LOG_I(NR_PHY, "SYNC REQ: SSB location changed:%d\n", fp->ssb_start_subcarrier);
+     }
+@@ -549,12 +1201,15 @@
+ {
+   TracyCZone(ctx, true);
+   int sampleShift = INT_MAX;
++  const int ct_prev = UE_FAB_CT(UE_FAB_CT_MAC); /* RRC->MAC messages, slot / DL indications */
+   const NR_DL_FRAME_PARMS *fp = &UE->frame_parms;
+   if (UE->sl_mode == 2)
+     fp = &UE->SL_UE_PHY_PARAMS.sl_frame_params;
+ 
+-  // process what RRC thread sent to MAC
++  // process what RRC thread sent to MAC (split: done by the MAC process on SLOT_RX)
+   do {
++    if (ue_split_mode() == 1)
++      break;
+     notifiedFIFO_elt_t *elt = pollNotifiedFIFO(&get_mac_inst(UE->Mod_id)->input_nf);
+     if (!elt) {
+       break;
+@@ -581,23 +1236,41 @@
+       };
+       UE->if_inst->dl_indication(&dl_indication);
+     }
+-
+-    sampleShift = pbch_processing(UE, proc, phy_data);
++    UE_FAB_CT(UE_FAB_CT_GLUE);
++    if (ue_fab_m())
++      ue_fab_pre(UE, proc, phy_data);
++
++    UE_FAB_CT(UE_FAB_CT_PBCH);
++    sampleShift = ue_fab_m() && ue_fab_pbch ? ue_fab_pbch(UE, proc, phy_data) /* UE_FAB_PBCH_ASYNC */
++                                            : pbch_processing(UE, proc, phy_data);
++    UE_FAB_CT(UE_FAB_CT_PDCCH);
+     pdcch_processing(UE, proc, phy_data);
++    UE_FAB_CT(UE_FAB_CT_GLUE);
++    if (ue_fab_m())
++      ue_fab_p7(UE, proc, phy_data);
++    if (ue_fab_m())
++      ue_fab_p12a(UE, proc, phy_data);
++    UE_FAB_CT(UE_FAB_CT_OTHER);
+     if (phy_data->dlsch[0].active
+         && (phy_data->dlsch[0].rnti_type == TYPE_C_RNTI_ || phy_data->dlsch[0].rnti_type == TYPE_RA_RNTI_)) {
+       // indicate to tx thread to wait for DLSCH decoding
+-      if (phy_data->dlsch_config.k1_feedback) {  // if feedback is 0 there is no HARQ associated with this DLSCH
++      if (phy_data->dlsch_config.k1_feedback  // if feedback is 0 there is no HARQ associated with this DLSCH
++          && !(ue_fab_m() && ue_fab_fack_nowait && ue_fab_fack_nowait(proc->frame_rx, proc->nr_slot_rx))
++          && !(ue_fab_b6d_noinc && ue_fab_b6d_noinc(phy_data->dlsch_config.k1_feedback))) {
+         const int ack_nack_slot = (proc->nr_slot_rx + phy_data->dlsch_config.k1_feedback) % fp->slots_per_frame;
+         tx_wait_for_dlsch[ack_nack_slot]++;
+       }
+     }
+   }
++  UE_FAB_CT(UE_FAB_CT_MAC); /* MAC stats print */
+   if (fp->frame_type == FDD || !dl_slot) {
+     // good time to print statistics, we don't have to spend time  to decode DCI
+     if (proc->frame_rx % 128 == 0) {
+       if (*stats_printed == false) {
+-        print_ue_mac_stats(UE->Mod_id, proc->frame_rx, proc->nr_slot_rx);
++        if (ue_split_mode() == 1)
++          ue_split_mac_stats(UE->Mod_id, proc->frame_rx, proc->nr_slot_rx);
++        else
++          print_ue_mac_stats(UE->Mod_id, proc->frame_rx, proc->nr_slot_rx);
+         *stats_printed = true;
+       }
+     } else {
+@@ -622,9 +1295,12 @@
+         sampleShift = psbch_pscch_processing(UE, proc, phy_data);
+       }
+     }
+-  } else
++  } else {
++    UE_FAB_CT(UE_FAB_CT_OTHER);
+     ue_ta_procedures(UE, proc->nr_slot_tx, proc->frame_tx);
++  }
+ 
++  UE_FAB_CT(ct_prev);
+   TracyCZoneEnd(ctx);
+   return sampleShift;
+ }
+@@ -636,6 +1312,10 @@
+   PHY_VARS_NR_UE    *UE   = rxtxD->UE;
+   nr_phy_data_t *phy_data = &rxtxD->phy_data;
+ 
++  if (ue_re_set_frame)
++    ue_re_set_frame(proc->frame_rx); /* P1: the DL actor's "frame being received" */
++  if (ue_fab_m())
++    ue_fab_p13d(UE, proc, phy_data);
+   if (!UE->sl_mode)
+     pdsch_processing(UE, proc, phy_data);
+ 
+@@ -743,7 +1423,10 @@
+ static void out_of_sync_rrc_timer_tick(PHY_VARS_NR_UE *UE, int num_frames, int *frame, int *hfn)
+ {
+   for (int i = 0; i < num_frames; i++) {
+-    nr_ue_rrc_timer_trigger(UE->Mod_id, *hfn, *frame, 0);
++    if (ue_split_mode() == 1)
++      ue_split_rrc_tick(UE->Mod_id, *hfn, *frame, 0);
++    else
++      nr_ue_rrc_timer_trigger(UE->Mod_id, *hfn, *frame, 0);
+     *frame = (*frame + 1) % MAX_FRAME_NUMBER;
+     if (*frame == 0)
+       (*hfn)++;
+@@ -829,6 +1512,10 @@
+   openair0_timestamp_t sync_timestamp;
+   bool stats_printed = false;
+ 
++  if (ue_fab_start)
++    ue_fab_start();
++  else
++    (void)ue_fab_m();
+   if (get_softmodem_params()->sync_ref && UE->sl_mode == 2) {
+     UE->is_synchronized = 1;
+   } else {
+@@ -856,11 +1543,15 @@
+             decoded_frame_rx = UE->SL_UE_PHY_PARAMS.sync_params.DFN;
+           else {
+             // We must wait the RRC layer decoded the MIB and sent us the frame number
++            if (ue_split_mode() == 1) {
++              decoded_frame_rx = ue_split_wait_mib(UE->Mod_id); /* split: the MAC process waits for the MIB */
++            } else {
+             notifiedFIFO_elt_t *elt = pullNotifiedFIFO(&mac->input_nf);
+             AssertFatal(elt != NULL, "fifo error while waiting for MIB");
+             process_msg_rcc_to_mac(NotifiedFifoData(elt), UE->Mod_id);
+             delNotifiedFIFO_elt(elt);
+             decoded_frame_rx = mac->mib_frame;
++            }
+           }
+           LOG_A(PHY, "UE synchronized! decoded_frame_rx=%d skipped_frames=%d\n", decoded_frame_rx, skipped_frames);
+           // shift the frame index with all the frames we trashed meanwhile we perform the synch search
+@@ -902,6 +1593,8 @@
+         out_of_sync_rrc_tick_hfn = (absolute_slot / nb_slot_frame) / MAX_FRAME_NUMBER;
+         out_of_sync_rrc_tick_seeded = true;
+       }
++      if (ue_re_sync)
++        ue_re_sync(UE, 0, 0); /* P2: not synchronised -> the board goes back to the raw IQ stream */
+       int sz = compute_sync_size(UE);
+       for (int i = 0; i < fp->nb_antennas_rx; i++)
+         sync_buf[i] = malloc(sz * sizeof(**sync_buf));
+@@ -951,6 +1644,8 @@
+         decoded_hfn_rx++;
+       // we do ++ first in the regular processing, so it will be begin of frame;
+       absolute_slot = (decoded_hfn_rx * MAX_FRAME_NUMBER + decoded_frame_rx) * nb_slot_frame - 1;
++      if (ue_re_sync)
++        ue_re_sync(UE, 1, decoded_frame_rx); /* P2: tables to the board, RE grid from the next frames on */
+       if (UE->sl_mode == 2) {
+         // Set to the slot where the SL-SSB was decoded
+         absolute_slot += UE->SL_UE_PHY_PARAMS.sync_params.slot_offset;
+@@ -978,6 +1673,8 @@
+       for (int i = 0; i < NUM_PROCESS_SLOT_TX_BARRIERS; i++) {
+         dynamic_barrier_reset(&UE->process_slot_tx_barriers[i]);
+       }
++      if (ue_fab_m())
++        ue_fab_resync_hook();
+       continue;
+     }
+ 
+@@ -987,11 +1684,14 @@
+ 
+     // start of normal case, the UE is in sync
+     absolute_slot++;
++    UE_FAB_CT_BEGIN(); /* the slot body starts (per-slot CPU timer) */
+     TracyCFrameMark;
+ 
+     // pretend we have 1 iq sample per slot
+     // and so nb_slot_frame * 100 iq samples per second (1 frame being 10ms)
+     time_manager_iq_samples(1, nb_slot_frame * 100);
++    if (ue_split_mode() == 1)
++      ue_split_tm_tick(1, nb_slot_frame * 100); /* split: the MAC process's PDCP / RLC timers */
+ 
+     int slot_nr = absolute_slot % nb_slot_frame;
+     nr_rxtx_thread_data_t curMsg = {0};
+@@ -1039,16 +1739,30 @@
+       apply_ntn_timing_advance_and_doppler(UE, fp, abs_subframe_tx);
+     }
+ 
++    UE_FAB_CT(UE_FAB_CT_GLUE); /* ue_re + ue_fab_slot */
++    if (ue_re_m()) { /* P2: slot hint, the slip OAI applies at the next frame, CFO words */
++      if (slot_nr == nb_slot_frame - 1)
++        ue_re_shift(iq_shift_to_apply, curMsg.proc.frame_rx + 1);
++      ue_re_slot(UE, curMsg.proc.frame_rx, slot_nr, firstSymSamp, get_samples_slot_timestamp(fp, slot_nr));
++    }
++    if (ue_fab_m())
++      ue_fab_slot(UE, curMsg.proc.frame_rx, slot_nr);
+     const int readBlockSize = get_readBlockSize(slot_nr, fp) - iq_shift_to_apply;
+     openair0_timestamp_t rx_timestamp;
++    UE_FAB_CT(UE_FAB_CT_READ);
+     int tmp = nrue_ru_read(UE, &rx_timestamp, (void **)rxp, readBlockSize, fp->nb_antennas_rx);
+     metadata meta = {.slot =  curMsg.proc.nr_slot_rx, .frame =  curMsg.proc.frame_rx};
+     UEscopeCopyWithMetadata(UE, ueTimeDomainSamples, rxp[0] - firstSymSamp, sizeof(c16_t), 1, readBlockSize, 0, &meta);
+     AssertFatal(readBlockSize == tmp, "read to rf board failed %d", tmp);
++    UE_FAB_CT(UE_FAB_CT_OTHER);
+     struct timespec current_time;
+     if (clock_gettime(CLOCK_REALTIME, &current_time)) {
+       LOG_E(PHY, "clock_gettime failed\n");
+     }
++    UE_FAB_CT(UE_FAB_CT_GLUE);
++    if (ue_fab_m())
++      ue_fab_p13c(curMsg.proc.frame_rx, slot_nr, &current_time, (int64_t)(rx_timestamp + readBlockSize));
++    UE_FAB_CT(UE_FAB_CT_OTHER);
+ 
+     if(slot_nr == (nb_slot_frame - 1)) {
+       // read in first symbol of next frame and adjust for timing drift
+@@ -1056,8 +1770,10 @@
+ 
+       if (first_symbols > 0) {
+         openair0_timestamp_t ignore_timestamp;
++        UE_FAB_CT(UE_FAB_CT_READ);
+         int tmp = nrue_ru_read(UE, &ignore_timestamp, (void **)UE->common_vars.rxdata, first_symbols, fp->nb_antennas_rx);
+         AssertFatal(first_symbols == tmp, "read to rf board failed %d", tmp);
++        UE_FAB_CT(UE_FAB_CT_OTHER);
+ 
+       } else
+         LOG_E(PHY,"can't compensate: diff =%d\n", first_symbols);
+@@ -1091,21 +1807,33 @@
+       writeBlockSize = 0;
+     }
+ 
++    UE_FAB_CT(UE_FAB_CT_MAC); /* RRC timers */
+     if (curMsg.proc.nr_slot_rx == 0)
+-      nr_ue_rrc_timer_trigger(UE->Mod_id, curMsg.proc.hfn_rx, curMsg.proc.frame_rx, curMsg.proc.gNB_id);
++      if (ue_split_mode() == 1)
++        ue_split_rrc_tick(UE->Mod_id, curMsg.proc.hfn_rx, curMsg.proc.frame_rx, curMsg.proc.gNB_id);
++      else
++        nr_ue_rrc_timer_trigger(UE->Mod_id, curMsg.proc.hfn_rx, curMsg.proc.frame_rx, curMsg.proc.gNB_id);
++    UE_FAB_CT(UE_FAB_CT_OTHER);
+ 
+     // RX slot processing. We launch and forget.
+     notifiedFIFO_elt_t *newRx = newNotifiedFIFO_elt(sizeof(nr_rxtx_thread_data_t), curMsg.proc.nr_slot_tx, NULL, UE_dl_processing);
+     nr_rxtx_thread_data_t *curMsgRx = (nr_rxtx_thread_data_t *)NotifiedFifoData(newRx);
+     *curMsgRx = (nr_rxtx_thread_data_t){.proc = curMsg.proc, .UE = UE};
+     int ret = UE_dl_preprocessing(UE, &curMsgRx->proc, tx_wait_for_dlsch, &curMsgRx->phy_data, &stats_printed);
+-    if (ret != INT_MAX)
++    if (ret != INT_MAX) {
+       shiftForNextFrame = ret;
++      if (ue_re_m()) /* P2: known early; the slot-19 call above repeats the value OAI really applies */
++        ue_re_shift(ret, curMsg.proc.frame_rx + (slot_nr == nb_slot_frame - 1 ? 2 : 1));
++    }
+     if (get_nrUE_params()->num_dl_actors > 0) {
+       pushNotifiedFIFO(&UE->dl_actors[curMsg.proc.nr_slot_rx % get_nrUE_params()->num_dl_actors].fifo, newRx);
+     } else {
+       newRx->processingFunc(curMsgRx);
+     }
++    UE_FAB_CT(UE_FAB_CT_GLUE);
++    if (ue_fab_m() && ue_fab_b6d_uci_pass)
++      ue_fab_b6d_uci_pass(UE, &curMsg.proc);
++    UE_FAB_CT(UE_FAB_CT_OTHER);
+ 
+     // apply new NTN timing information
+     apply_ntn_config(UE,
+@@ -1136,12 +1864,18 @@
+ 
+     dynamic_barrier_t *next_barrier = &UE->process_slot_tx_barriers[next_tx_slot_and_frame % NUM_PROCESS_SLOT_TX_BARRIERS];
+     curMsgTx->next_barrier = next_barrier;
++    UE_FAB_CT(UE_FAB_CT_GLUE);
++    if (ue_fab_m() && ue_fab_b6d_tx_created)
++      ue_fab_b6d_tx_created(curMsgTx->proc.frame_tx, curMsgTx->proc.nr_slot_tx, curMsgTx->proc.tx_slot_type,
++                            (int64_t)curMsgTx->proc.timestamp_tx);
++    UE_FAB_CT(UE_FAB_CT_OTHER);
+     dynamic_barrier_update(&UE->process_slot_tx_barriers[slot_and_frame % NUM_PROCESS_SLOT_TX_BARRIERS],
+                            tx_wait_for_dlsch[slot] + wait_for_prev_slot,
+                            start_process_slot_tx,
+                            newTx);
+     stream_status = STREAM_STATUS_SYNCED;
+     tx_wait_for_dlsch[slot] = 0;
++    UE_FAB_CT_END(); /* the slot body ends */
+   }
+   LOG_W(NR_PHY, "UE main thread is ending\n");
+   return NULL;
+--- a/executables/nr-uesoftmodem.c
++++ b/executables/nr-uesoftmodem.c
+@@ -1,5 +1,6 @@
+ /*
+  * SPDX-License-Identifier: LicenseRef-CSSL-1.0
++ * Modified for RFSoC UE
+  */
+ 
+ 
+@@ -280,6 +281,7 @@
+ configmodule_interface_t *uniqCfg = NULL;
+ nrLDPC_coding_interface_t nrLDPC_coding_interface = {0};
+ 
++#include "executables/ue_split.h"
+ int main(int argc, char **argv)
+ {
+   start_background_system();
+@@ -459,6 +461,13 @@
+     }
+   }
+ 
++  if (ue_split_mode() == 2) {
++    /* split, MAC process: no radio, no UE_thread; requests from the PHY process are executed by the receiver */
++    ue_split_mac_start();
++    printf("TYPE <CTRL-C> TO TERMINATE\n");
++    itti_wait_tasks_end(trigger_deregistration);
++    return 0;
++  }
+   nrue_init_openair0();
+ 
+   lock_memory_to_ram();
+--- a/openair1/PHY/MODULATION/slot_fep_nr.c
++++ b/openair1/PHY/MODULATION/slot_fep_nr.c
+@@ -1,5 +1,6 @@
+ /*
+  * SPDX-License-Identifier: LicenseRef-CSSL-1.0
++ * Modified for RFSoC UE
+  */
+ 
+ #include "PHY/defs_gNB.h"
+@@ -9,6 +10,8 @@
+ #include "PHY/NR_UE_ESTIMATION/nr_estimation.h"
+ #include "PHY/nr_phy_common/inc/nr_phy_common.h"
+ #include <common/utils/LOG/log.h>
++#include "executables/ue_re.h"
++#include "executables/ue_fab_hooks.h"
+ 
+ /* rxdataF should be 16 bytes aligned */
+ void nr_symbol_fep(const NR_DL_FRAME_PARMS *frame_parms,
+@@ -62,6 +65,14 @@
+               frame_parms->symbols_per_slot - 1);
+   AssertFatal(slot < frame_parms->slots_per_frame, "slot_fep: Ns must be between 0 and %d\n", frame_parms->slots_per_frame - 1);
+ 
++  /* P1: the serving cell's REs come from the board (UE_RE=1 and the plugin's RE mode; else re_m = 0) */
++  const int re_m = (ue && sample_offset == 0 && linktype == link_type_dl && frame_parms->nb_antennas_rx == 1) ? ue_re_m() : 0;
++  const int re_n = frame_parms->N_RB_DL * NR_NB_SC_PER_RB;
++  if (re_m && ue_re_fep(re_m, slot, symbol, re_n, &rxdataF[0][frame_parms->ofdm_symbol_size * symbol]))
++    return 0;
++  if (re_m && ue_fab_m() && ue_fab_p14(slot, symbol, re_n, &rxdataF[0][frame_parms->ofdm_symbol_size * symbol]))
++    return 0;
++
+   bool is_sl = (linktype == link_type_sl);
+   bool is_synchronized = (ue) ? ue->is_synchronized : false;
+   unsigned int nb_prefix_samples = frame_parms->nb_prefix_samples;
+@@ -122,6 +133,8 @@
+   time_stats_t* dft_stats = NULL;
+   if (ue) dft_stats = &ue->phy_cpu_stats.cpu_time_stats[RX_DFT_STATS];
+   nr_symbol_fep(frame_parms, slot, symbol, linktype, rxdata_symb_ptr, rxdataF_symb_ptr, dft_stats);
++  if (re_m & 2) /* P1 shadow: compare with the board's REs (and use them in shadow-use mode) */
++    ue_re_fep_post(re_m, slot, symbol, re_n, rxdataF_symb_ptr[0]);
+   return 0;
+ }
+ 
+--- a/openair1/PHY/NR_UE_ESTIMATION/nr_adjust_synch_ue.c
++++ b/openair1/PHY/NR_UE_ESTIMATION/nr_adjust_synch_ue.c
+@@ -1,5 +1,6 @@
+ /*
+  * SPDX-License-Identifier: LicenseRef-CSSL-1.0
++ * Modified for RFSoC UE
+  */
+ 
+ #include "PHY/defs_nr_UE.h"
+@@ -8,6 +9,8 @@
+ 
+ //#define DEBUG_PHY
+ 
++int tfix_gate(PHY_VARS_NR_UE *UE, int frame, int slot, int *max_pos, int max_val) __attribute__((weak));
++
+ // Adjust location synchronization point to account for drift
+ // The adjustment is performed once per frame based on the
+ // last channel estimate of the receiver
+@@ -38,6 +41,8 @@
+     }
+   }
+ 
++  if (tfix_gate && !tfix_gate(ue, frame, slot, &max_pos, max_val))
++    return -round(ue->max_pos_acc * get_nrUE_params()->time_sync_I); /* held: no P step, no IIR / acc update (I term 0 by default) */
+   // filter position to reduce jitter
+   const int ncoef = 32767 - coef;
+   ue->max_pos_iir = ((ue->max_pos_iir * coef) >> 15) + (max_pos * ncoef);
+--- a/openair1/PHY/NR_UE_ESTIMATION/nr_ue_measurements.c
++++ b/openair1/PHY/NR_UE_ESTIMATION/nr_ue_measurements.c
+@@ -1,5 +1,6 @@
+ /*
+  * SPDX-License-Identifier: LicenseRef-CSSL-1.0
++ * Modified for RFSoC UE
+  */
+ 
+ /*!
+@@ -178,6 +179,8 @@
+     ue->if_inst->meas_ind(ue->Mod_id, proc->gNB_id, Nid_cell, false, true, rsrp_dBm);
+ }
+ 
++void plfix_gate(int frame, int slot, int ssb, int *rsrp_dBm, float *sinr_dB) __attribute__((weak));
++
+ // This function implements:
+ // - SS reference signal received power (SS-RSRP) as per clause 5.1.1 of 3GPP TS 38.215 version 16.3.0 Release 16
+ // - no Layer 3 filtering implemented (no filterCoefficient provided from RRC)
+@@ -219,12 +222,16 @@
+         ue->measurements.ssb_sinr_dB[ssb_index]);
+ 
+   // Send SS measurements to MAC
++  int pl_rsrp = ue->measurements.ssb_rsrp_dBm[ssb_index];
++  float pl_sinr = ue->measurements.ssb_sinr_dB[ssb_index];
++  if (plfix_gate)
++    plfix_gate(proc->frame_rx, proc->nr_slot_rx, ssb_index, &pl_rsrp, &pl_sinr);
+   send_ssb_rsrp_meas(ue,
+                      proc,
+                      ue->frame_parms.Nid_cell,
+-                     ue->measurements.ssb_rsrp_dBm[ssb_index],
++                     pl_rsrp,
+                      ssb_index,
+-                     ue->measurements.ssb_sinr_dB[ssb_index]);
++                     pl_sinr);
+ }
+ 
+ static void reset_neighboring_cell_info(fapi_nr_neighboring_cell_t *neighbor_cell,
+--- a/openair1/PHY/NR_UE_TRANSPORT/csi_rx.c
++++ b/openair1/PHY/NR_UE_TRANSPORT/csi_rx.c
+@@ -1,5 +1,6 @@
+ /*
+  * SPDX-License-Identifier: LicenseRef-CSSL-1.0
++ * Modified for RFSoC UE
+  */
+ 
+ /***********************************************************************
+@@ -23,6 +24,7 @@
+ #include "PHY/NR_REFSIG/nr_refsig.h"
+ #include "common/utils/nr/nr_common.h"
+ #include "PHY/NR_UE_ESTIMATION/filt16a_32.h"
++#include "executables/ue_fab_hooks.h"
+ 
+ //#define NR_CSIRS_DEBUG
+ //#define NR_CSIIM_DEBUG
+@@ -1270,6 +1272,17 @@
+       nr_csi_rs_cqi_estimation(precoded_sinr_dB, &cqi);
+   }
+ 
++  if (ue_fab_m()) {
++    const ue_fab_p9_oai_t v = {
++        .bitmap = csirs_config_pdu->measurement_bitmap, .rsrp = rsrp, .noise = noise_power,
++        .noise_used = csi_info->csi_im_meas_computed ? csi_info->interference_plus_noise_power : noise_power,
++        .rsrp_dBm = rsrp_dBm,
++        .gain_term = (int)openair0_cfg_g[ue->rf_map.card].rx_gain[0] - (int)openair0_cfg_g[ue->rf_map.card].rx_gain_offset[0],
++        .log2_maxh = log2_maxh, .ri = rank_indicator, .i11 = pmi.i_1_1, .i12 = pmi.i_1_2, .i13 = pmi.i_1_3, .i2 = pmi.i_2,
++        .sinr = precoded_sinr_dB, .cqi = cqi};
++    if (ue_fab_p9_oai(proc->frame_rx, proc->nr_slot_rx, 1, res_idx, &v))
++      return;
++  }
+   int trs_cfo = 0;
+   const bool do_trs_est = (csirs_config_pdu->csi_type == 0) && (res_idx == 1);
+   if (do_trs_est) {
+--- a/openair1/PHY/NR_UE_TRANSPORT/dci_nr.c
++++ b/openair1/PHY/NR_UE_TRANSPORT/dci_nr.c
+@@ -1,5 +1,6 @@
+ /*
+  * SPDX-License-Identifier: LicenseRef-CSSL-1.0
++ * Modified for RFSoC UE
+  */
+ 
+ /*!
+@@ -19,6 +20,7 @@
+ #include "PHY/CODING/coding_extern.h"
+ #include "PHY/nr_phy_common/inc/nr_phy_common.h"
+ #include "PHY/NR_REFSIG/nr_refsig.h"
++#include "executables/ue_fab_hooks.h"
+ #include "PHY/sse_intrin.h"
+ #include "common/utils/nr/nr_common.h"
+ #include <openair1/PHY/TOOLS/phy_scope_interface.h>
+@@ -587,6 +589,10 @@
+           dci_ind.dci_list[i].dci_format);
+   }
+ 
++  if (ue_fab_m() && ue_fab_p12s(proc, phy_data, &dci_ind)) {
++    phy_pdcch_config->nb_search_space = 0;
++    return;
++  }
+   /* Send to MAC */
+   nr_downlink_indication_t dl_indication = (nr_downlink_indication_t){.gNB_index = proc->gNB_id,
+                                                                       .module_id = ue->Mod_id,
+--- a/openair1/SCHED_NR_UE/fapi_nr_ue_l1.c
++++ b/openair1/SCHED_NR_UE/fapi_nr_ue_l1.c
+@@ -1,5 +1,6 @@
+ /*
+  * SPDX-License-Identifier: LicenseRef-CSSL-1.0
++ * Modified for RFSoC UE
+  */
+ 
+ /*
+@@ -17,6 +18,9 @@
+ #include "utils.h"
+ #include "SCHED_NR_UE/phy_sch_processing_time.h"
+ 
++/* set by executables/ue_split.c in the PHY process of the split UE; NULL otherwise */
++void (*ue_split_harq_hook)(int mod_id, uint8_t pid, int cw, uint8_t ack) = NULL;
++
+ const char *const dl_pdu_type[] = {"DCI", "DLSCH", "RA_DLSCH", "SI_DLSCH", "P_DLSCH", "CSI_RS", "CSI_IM", "TA"};
+ const char *const ul_pdu_type[] = {"PRACH", "PUCCH", "PUSCH", "SRS"};
+ 
+@@ -41,7 +45,10 @@
+     LOG_E(PHY, "Invalid number of layers %d for DLSCH\n", dlsch->cw_info.Nl);
+     // setting NACK for this TB
+     dlsch->active = false;
+-    update_harq_status(mac, current_harq_pid, cw_idx, 0);
++    if (ue_split_harq_hook)
++      ue_split_harq_hook(0, current_harq_pid, cw_idx, 0); /* split: to the MAC process */
++    else
++      update_harq_status(mac, current_harq_pid, cw_idx, 0);
+     return;
+   }
+ 
+@@ -60,7 +67,10 @@
+     // Reset the following flag to skip PDSCH procedures in that case and retrasmit harq status
+     dlsch->active = false;
+     LOG_W(NR_MAC, "dlsch0_harq->status not ACTIVE due to false retransmission harq pid: %d\n", current_harq_pid);
+-    update_harq_status(mac, current_harq_pid, cw_idx, dlsch_harq->decodeResult);
++    if (ue_split_harq_hook)
++      ue_split_harq_hook(0, current_harq_pid, cw_idx, dlsch_harq->decodeResult); /* split: to the MAC process */
++    else
++      update_harq_status(mac, current_harq_pid, cw_idx, dlsch_harq->decodeResult);
+   }
+ }
+ 
+--- a/openair1/SCHED_NR_UE/phy_procedures_nr_ue.c
++++ b/openair1/SCHED_NR_UE/phy_procedures_nr_ue.c
+@@ -1,5 +1,6 @@
+ /*
+  * SPDX-License-Identifier: LicenseRef-CSSL-1.0
++ * Modified for RFSoC UE
+  */
+ 
+ /*!
+@@ -45,6 +46,9 @@
+ #include "UTIL/OPT/opt.h"
+ #include "T.h"
+ #include "instrumentation.h"
++#include "executables/ue_re.h"
++#include "executables/ue_fab_hooks.h"
++void cfofix_pbch(PHY_VARS_NR_UE *UE, double est_hz) __attribute__((weak));
+ 
+ static const unsigned int gain_table[31] = {100,  112,  126,  141,  158,  178,  200,  224,  251, 282,  316,
+                                             359,  398,  447,  501,  562,  631,  708,  794,  891, 1000, 1122,
+@@ -179,7 +183,22 @@
+ // - handle RAR TA application as per ch 4.2 TS 38.213
+ void ue_ta_procedures(PHY_VARS_NR_UE *ue, int slot_tx, int frame_tx)
+ {
+-  if (frame_tx == ue->ta_frame && slot_tx == ue->ta_slot) {
++  /* UE track: OAI applied the TA only on an exact frame/slot match. The TA PDU reaches the PHY in a DL slot after the
++    TB's RX_IND, so with rx2tx >= 6 the target TX slot (PDSCH slot + 6) has already been processed and the command
++    waited for the 10.24 s frame wrap. Apply at the first TX slot >= target instead (late ones logged). */
++  int ta_late = -1;
++  if (ue->ta_frame >= 0 && ue->ta_slot >= 0) {
++    const int spf = ue->frame_parms.slots_per_frame;
++    const int d = ((frame_tx - ue->ta_frame + 1024) % 1024) * spf + slot_tx - ue->ta_slot;
++    if (d >= 0 && d < 512 * spf)
++      ta_late = d;
++  }
++  if (ta_late > 0)
++    LOG_I(PHY, "[UE %d] %d.%d TA command applied %d slot(s) after its target %d.%d\n", ue->Mod_id, frame_tx, slot_tx, ta_late,
++          ue->ta_frame, ue->ta_slot);
++  if (ta_late >= 0 && ue_fab_m())
++    ue_fab_ta_lag(ta_late);
++  if (ta_late >= 0) {
+     uint16_t ofdm_symbol_size = ue->frame_parms.ofdm_symbol_size;
+ 
+     // convert time factor "16 * 64 * T_c / (2^mu)" in N_TA calculation in TS38.213 section 4.2 to samples by multiplying with
+@@ -320,6 +339,7 @@
+                         // is a problem
+ }
+ 
++extern int ue_fab_txgrid_lazy(void) __attribute__((weak)); /* h5 (executables/ue_fab_h5.h): 1 = clear the slot's grid only if OAI builds the slot */
+ void phy_procedures_nrUE_TX(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_phy_data_tx_t *phy_data, c16_t **txp)
+ {
+   const int slot_tx = proc->nr_slot_tx;
+@@ -333,7 +353,9 @@
+ 
+   const int samplesF_per_slot = ue->frame_parms.symbols_per_slot * ue->frame_parms.ofdm_symbol_size;
+   c16_t txdataF_buf[ue->frame_parms.nb_antennas_tx * samplesF_per_slot] __attribute__((aligned(32)));
+-  memset(txdataF_buf, 0, sizeof(txdataF_buf));
++  const int h5_lazy = ue_fab_txgrid_lazy && ue_fab_txgrid_lazy();
++  if (!h5_lazy)
++    memset(txdataF_buf, 0, sizeof(txdataF_buf));
+   c16_t *txdataF[ue->frame_parms.nb_antennas_tx]; /* workaround to be compatible with current txdataF usage in all tx procedures. */
+   for(int i=0; i< ue->frame_parms.nb_antennas_tx; ++i)
+     txdataF[i] = &txdataF_buf[i * samplesF_per_slot];
+@@ -343,6 +365,12 @@
+ 
+   start_meas_nr_ue_phy(ue, PHY_PROC_TX);
+ 
++  if (ue_fab_m() && ue_fab_p10(ue, proc, phy_data)) {
++    stop_meas_nr_ue_phy(ue, PHY_PROC_TX);
++    return;
++  }
++  if (h5_lazy)
++    memset(txdataF_buf, 0, sizeof(txdataF_buf)); /* 229 376 bytes per UL slot at 100 MHz, for nothing when the board builds the slot */
+   nr_ue_ulsch_procedures(ue, frame_tx, slot_tx, phy_data, (c16_t **)&txdataF, was_symbol_used);
+ 
+   if (phy_data->srs_vars.active)
+@@ -354,17 +382,25 @@
+ 
+   // Don't do OFDM Mod if txdata contains prach
+   const NR_UE_PRACH *prach_var = ue->prach_vars[proc->gNB_id];
++  /* with the uplink in RE mode the grid is parked for the in-order write (the board does the rotation, IFFT and
++    CP); the time buffer is left alone. A PRACH slot stays a time-domain slot: cleared first, so it never carries
++    stale samples. */
++  const int re_ul = (ue->frame_parms.nb_antennas_tx == 1 && !ue->no_phase_pre_comp) ? (ue_re_m() & 8) : 0;
+   if (!prach_var->active) {
+-    start_meas_nr_ue_phy(ue, OFDM_MOD_STATS);
+-    nr_tx_rotation_and_ofdm_mod(proc->nr_slot_tx,
+-                                &ue->frame_parms,
+-                                ue->frame_parms.nb_antennas_tx,
+-                                (c16_t **)txdataF,
+-                                txp,
+-                                link_type_ul,
+-                                was_symbol_used,
+-                                ue->no_phase_pre_comp);
+-    stop_meas_nr_ue_phy(ue, OFDM_MOD_STATS);
++    if (!re_ul || !ue_re_tx_park(frame_tx, slot_tx, txdataF[0], ue->frame_parms.ofdm_symbol_size, was_symbol_used)) {
++      start_meas_nr_ue_phy(ue, OFDM_MOD_STATS);
++      nr_tx_rotation_and_ofdm_mod(proc->nr_slot_tx,
++                                  &ue->frame_parms,
++                                  ue->frame_parms.nb_antennas_tx,
++                                  (c16_t **)txdataF,
++                                  txp,
++                                  link_type_ul,
++                                  was_symbol_used,
++                                  ue->no_phase_pre_comp);
++      stop_meas_nr_ue_phy(ue, OFDM_MOD_STATS);
++    }
++  } else if (re_ul) {
++    memset(txp[0], 0, sizeof(c16_t) * get_samples_per_slot(slot_tx, &ue->frame_parms));
+   }
+ 
+   nr_ue_prach_procedures(ue, proc, txp);
+@@ -463,6 +499,19 @@
+   c16_t(*dl_ch_magb)[pdsch_buf_size_max] = (c16_t(*)[pdsch_buf_size_max])scratch->dl_ch_magb;
+   c16_t(*dl_ch_magr)[pdsch_buf_size_max] = (c16_t(*)[pdsch_buf_size_max])scratch->dl_ch_magr;
+   c16_t(*rho_dl)[pdsch_buf_size_max] = (c16_t(*)[pdsch_buf_size_max])scratch->rho_dl;
++  if (dlsch->cw_info.Nl < 1 || dlsch->cw_info.Nl > max_layers
++      || (uint32_t)ceil_mod(freq_alloc->num_rbs * NR_NB_SC_PER_RB, 16) > pdsch_buf_size_max) { /* c5live: PDSCH buffer guard */
++    static unsigned n_pdsch_guard;
++    const unsigned n_guard = __atomic_add_fetch(&n_pdsch_guard, 1, __ATOMIC_RELAXED);
++    LOG_E(PHY,
++          "[u9 pdsch_guard] PDSCH refused #%u: %d.%d rnti %04x harq %d Nl %d (buffers for %d layers), %d RBs (first %d last %d, "
++          "alloc type %d, BWP %d+%d), %d REs/symbol (buffer %u), dmrs_ports 0x%x, symbols %d+%d, mcs %d rv %d\n",
++          n_guard, proc->frame_rx, proc->nr_slot_rx, dlsch->rnti, dlschCfg->harq_process_nbr, dlsch->cw_info.Nl, max_layers,
++          freq_alloc->num_rbs, freq_alloc->first_rb, freq_alloc->last_rb, dlschCfg->resource_alloc, dlschCfg->BWPStart,
++          dlschCfg->BWPSize, ceil_mod(freq_alloc->num_rbs * NR_NB_SC_PER_RB, 16), pdsch_buf_size_max, dlschCfg->dmrs_ports,
++          dlschCfg->start_symbol, dlschCfg->number_symbols, dlsch->cw_info.mcs, dlsch->cw_info.rv);
++    return -1;
++  }
+ 
+   NR_DL_FRAME_PARMS *frame_parms = &ue->frame_parms;
+   uint32_t nvar = 0;
+@@ -696,7 +745,7 @@
+     /* Grant arrived (dlsch active, LLRs demodulated) but the HARQ process is no longer ACTIVE. */
+     LOG_E(NR_PHY, "Internal error nr_ue_dlsch_procedure() no active cw slot %d harq %d (now %d.%d status %d activated %d.%d)\n",
+           nr_slot_rx, harq_pid, frame_rx, nr_slot_rx, dl_harq->status, dl_harq->activated_frame, dl_harq->activated_slot);
+-    if (config->k1_feedback) {
++    if (config->k1_feedback && !(ue_fab_b6d_nojoin && ue_fab_b6d_nojoin(config->k1_feedback, 0))) {
+       const int ack_nack_slot_and_frame = (proc->nr_slot_rx + config->k1_feedback) + proc->frame_rx * fp->slots_per_frame;
+       dynamic_barrier_join(&ue->process_slot_tx_barriers[ack_nack_slot_and_frame % NUM_PROCESS_SLOT_TX_BARRIERS]);
+     }
+@@ -707,7 +756,7 @@
+   if (dl_harq->activated_frame != frame_rx || dl_harq->activated_slot != nr_slot_rx) {
+     LOG_W(NR_PHY, "%d.%d DLSCH harq %d late decode skipped, re-armed %d.%d first_rx %d\n",
+           frame_rx, nr_slot_rx, harq_pid, dl_harq->activated_frame, dl_harq->activated_slot, dl_harq->first_rx);
+-    if (config->k1_feedback) {
++    if (config->k1_feedback && !(ue_fab_b6d_nojoin && ue_fab_b6d_nojoin(config->k1_feedback, 1))) {
+       const int ack_nack_slot_and_frame = (proc->nr_slot_rx + config->k1_feedback) + proc->frame_rx * fp->slots_per_frame;
+       dynamic_barrier_join(&ue->process_slot_tx_barriers[ack_nack_slot_and_frame % NUM_PROCESS_SLOT_TX_BARRIERS]);
+     }
+@@ -723,6 +772,9 @@
+   nr_dlsch_decoding(ue, proc, dlsch, cw_idx, config, llr, output, freq_alloc->num_rbs, G);
+   stop_meas_nr_ue_phy(ue, DLSCH_DECODING_STATS);
+ 
++  if (ue_fab_m())
++    ue_fab_p8_oai(frame_rx, nr_slot_rx, harq_pid, dl_harq->decodeResult, output, dlsch->cw_info.TBS / 8);
++
+   int ind_type = -1;
+   switch (dlsch->rnti_type) {
+     case TYPE_RA_RNTI_:
+@@ -772,7 +824,8 @@
+   }
+ 
+   // DLSCH decoding finished! don't wait anymore in Tx process, we know if we should answer ACK/NACK PUCCH
+-  if ((dlsch->rnti_type == TYPE_C_RNTI_ || dlsch->rnti_type == TYPE_RA_RNTI_) && config->k1_feedback) {
++  if ((dlsch->rnti_type == TYPE_C_RNTI_ || dlsch->rnti_type == TYPE_RA_RNTI_) && config->k1_feedback
++      && !(ue_fab_b6d_nojoin && ue_fab_b6d_nojoin(config->k1_feedback, 2))) {
+     const int ack_nack_slot_and_frame = (proc->nr_slot_rx + config->k1_feedback) + proc->frame_rx * fp->slots_per_frame;
+     dynamic_barrier_join(&ue->process_slot_tx_barriers[ack_nack_slot_and_frame % NUM_PROCESS_SLOT_TX_BARRIERS]);
+   }
+@@ -847,6 +900,8 @@
+   NR_UE_PDCCH_CONFIG *phy_pdcch_config = &phy_data->phy_pdcch_config;
+   if (phy_pdcch_config->nb_search_space == 0)
+     return;
++  if (ue_fab_m() && ue_fab_p12(ue, proc, phy_data))
++    return;
+ 
+   TracyCZone(ctx, true);
+   /* process PDCCH */
+@@ -859,6 +914,8 @@
+   c16_t pdcch_llr[phy_pdcch_config->nb_search_space][num_monitoring_occ][max_nb_symb_pdcch * llr_size_symbol];
+   int start_symb_pdcch, last_symb_pdcch;
+   set_first_last_pdcch_symb(phy_pdcch_config, fp->symbols_per_slot, &start_symb_pdcch, &last_symb_pdcch);
++  if (ue_fab_m())
++    ue_fab_p13e(ue, proc, last_symb_pdcch);
+ 
+   /* Temporarily loop over symbols in the slot, perform OFDM demod and process PDCCH.
+      When symbol based proc design is fully merged, this function will be called to process only one symbol
+@@ -1060,11 +1117,15 @@
+         LOG_E(PHY, "Frame %d, slot %d, SSB Index %d. Error decoding PBCH!\n", proc->frame_rx, proc->nr_slot_rx, *ssbIndex);
+       else
+         T(T_NRUE_PHY_MIB, T_INT(proc->frame_rx), T_INT(proc->nr_slot_rx), T_INT(*ssbIndex), T_BUFFER(pbchResult.decoded_output, 3));
++      if (ue_fab_m() && ue_fab_c6_pbch)
++        ue_fab_c6_pbch(pbchSuccess == 0, UE->freq_offset, UE->measurements.ssb_rsrp_dBm[*ssbIndex]);
+       // Measure timing offset if PBCH is present in slot
+       if (UE->no_timing_correction == 0 && pbchSuccess == 0) {
+         sampleShift = nr_adjust_synch_ue(&UE->frame_parms, UE, pbch_ch_est_time, proc->frame_rx, proc->nr_slot_rx, 16384);
+       }
+ 
++      if (cfofix_pbch && pbchSuccess == 0 && !get_nrUE_params()->cont_fo_comp)
++        cfofix_pbch(UE, nr_ue_pbch_freq_offset(&UE->frame_parms, pbch_ch_est_sym1, pbch_ch_est_sym3));
+       // Continuous FO estimation and compensation
+       if (get_nrUE_params()->cont_fo_comp && pbchSuccess == 0) {
+         double freq_offset = nr_ue_pbch_freq_offset(&UE->frame_parms, pbch_ch_est_sym1, pbch_ch_est_sym3);
+@@ -1164,7 +1225,7 @@
+   PHY_NR_MEASUREMENTS *measurements = &ue->measurements;
+ 
+   // Measurements on known neighboring cells
+-  if (check_neighboring_cells_task(ue, measurements->meas_request_pending)) {
++  if (check_neighboring_cells_task(ue, measurements->meas_request_pending) && !(ue_fab_m() && ue_fab_p13n(proc))) {
+     measurements->meas_request_pending = true;
+     nr_meas_task_args_t *args = create_meas_task_args(proc, ue);
+     task_t t = {.func = nr_ue_meas_neighboring_cell, .args = args};
+@@ -1203,7 +1264,7 @@
+   __attribute__ ((aligned(32))) c16_t rxdataF[ue->frame_parms.nb_antennas_rx][rxdataF_sz];
+ 
+   // do procedures for CSI-IM
+-  if (phy_data->csiim_vars.active == 1) {
++  if (phy_data->csiim_vars.active == 1 && !(ue_fab_m() && ue_fab_p9(ue, proc, phy_data, -1))) {
+     for(int symb_idx = 0; symb_idx < 4; symb_idx++) {
+       int symb = phy_data->csiim_vars.csiim_config_pdu.l_csiim[symb_idx];
+       if (!slot_fep_map[symb]) {
+@@ -1212,6 +1273,10 @@
+       }
+     }
+     nr_ue_csi_im_procedures(ue, rxdataF, &phy_data->csiim_vars.csiim_config_pdu);
++    if (ue_fab_m()) {
++      const ue_fab_p9_oai_t v = {.im_power = ue->nr_csi_info->interference_plus_noise_power};
++      ue_fab_p9_oai(proc->frame_rx, proc->nr_slot_rx, 2, -1, &v);
++    }
+   }
+ 
+   // do procedures for CSI-RS
+@@ -1223,7 +1288,7 @@
+     */
+     c16_t trs_estimates[ue->frame_parms.nb_antennas_rx][1][ue->frame_parms.ofdm_symbol_size];
+     for (int res = 0; res < MAX_CSI_RES_SLOT; res++) {
+-      if (phy_data->csirs_vars[res].active == 1) {
++      if (phy_data->csirs_vars[res].active == 1 && !(ue_fab_m() && ue_fab_p9(ue, proc, phy_data, res))) {
+         for (int symb = 0; symb < ue->frame_parms.symbols_per_slot; symb++) {
+           if (is_csi_rs_in_symbol(phy_data->csirs_vars[res].csirs_config_pdu, symb)) {
+             if (!slot_fep_map[symb]) {
+@@ -1253,6 +1318,8 @@
+     NR_UE_DLSCH_t *dlsch = &phy_data->dlsch[c];
+     if (!dlsch->active)
+       continue;
++    if (ue_fab_m() && ue_fab_p8(ue, proc, phy_data, c))
++      continue;
+ 
+     uint16_t nb_symb_sch = dlsch_config->number_symbols;
+     uint16_t start_symb_sch = dlsch_config->start_symbol;
+@@ -1310,7 +1377,7 @@
+       nr_ue_dlsch_procedures(ue, proc, dlsch, c, G, &freq_alloc, dlsch_config, llr[c]);
+     } else {
+       LOG_E(NR_PHY, "Demodulation impossible, internal error\n");
+-      if (dlsch_config->k1_feedback) {
++      if (dlsch_config->k1_feedback && !(ue_fab_b6d_nojoin && ue_fab_b6d_nojoin(dlsch_config->k1_feedback, 3))) {
+         const int ack_nack_slot_and_frame =
+             proc->nr_slot_rx + dlsch_config->k1_feedback + proc->frame_rx * ue->frame_parms.slots_per_frame;
+         dynamic_barrier_join(&ue->process_slot_tx_barriers[ack_nack_slot_and_frame % NUM_PROCESS_SLOT_TX_BARRIERS]);
+@@ -1327,7 +1394,7 @@
+       memcpy(ue->phy_sim_rxdataF + start_symb_sch * ue->frame_parms.ofdm_symbol_size * sizeof(c16_t),
+              &rxdataF[0][start_symb_sch * ue->frame_parms.ofdm_symbol_size],
+              sizeof(int32_t) * nb_symb_sch * ue->frame_parms.ofdm_symbol_size);
+-    if (ue->phy_sim_pdsch_llr)
++    if (ue->phy_sim_pdsch_llr && ret_pdsch >= 0) /* c5live: not for a PDSCH the buffer guard refused */
+       memcpy(ue->phy_sim_pdsch_llr, llr[c], sizeof(int16_t) * rx_llr_buf_sz);
+ 
+   }
+--- a/openair2/LAYER2/NR_MAC_UE/config_ue.c
++++ b/openair2/LAYER2/NR_MAC_UE/config_ue.c
+@@ -1,5 +1,6 @@
+ /*
+  * SPDX-License-Identifier: LicenseRef-CSSL-1.0
++ * Modified for RFSoC UE
+  */
+ 
+ /*
+@@ -18,6 +19,7 @@
+ #include "RRC/NR_UE/verify_RRC.h"
+ #include "RRC/NR_UE/L2_interface_ue.h"
+ #include "oai_asn1.h"
++#include "executables/ue_fab_hooks.h"
+ 
+ #define ASIGN_P_VAL(dst, src) \
+   do {                        \
+@@ -1113,6 +1115,10 @@
+   else if (mac->state == UE_NOT_SYNC_RECONF)
+     mac->state = UE_PERFORMING_RA;
+ 
++  if (ue_fab_fp_cfg_post && ue_fab_m())
++    ue_fab_fp_cfg_post(2, mib->pdcch_ConfigSIB1.controlResourceSetZero | mib->pdcch_ConfigSIB1.searchSpaceZero << 8
++                       | mib->dmrs_TypeA_Position << 16 | mib->subCarrierSpacingCommon << 20
++                       | mib->ssb_SubcarrierOffset << 24);
+   ret = pthread_mutex_unlock(&mac->if_mutex);
+   AssertFatal(!ret, "mutex failed %d\n", ret);
+ }
+@@ -1904,6 +1910,8 @@
+     default:
+       AssertFatal(false, "Invalid MAC reset cause %d\n", cause);
+   }
++  if (ue_fab_fp_cfg_post && ue_fab_m())
++    ue_fab_fp_cfg_post(0, 0);
+   ret = pthread_mutex_unlock(&mac->if_mutex);
+   AssertFatal(!ret, "mutex failed %d\n", ret);
+ }
+@@ -2073,6 +2081,8 @@
+ void nr_rrc_mac_config_req_sib1(module_id_t module_id, int cc_idP, NR_SIB1_t *sib1, bool can_start_ra)
+ {
+   NR_UE_MAC_INST_t *mac = get_mac_inst(module_id);
++  if (ue_fab_fp_cfg_pre && ue_fab_m())
++    ue_fab_fp_cfg_pre();
+   int ret = pthread_mutex_lock(&mac->if_mutex);
+   AssertFatal(!ret, "mutex failed %d\n", ret);
+   NR_SI_SchedulingInfo_t *si_SchedulingInfo = sib1->si_SchedulingInfo;
+@@ -2113,6 +2123,8 @@
+ 
+   mac->if_module->phy_config_request(&mac->phy_config);
+   mac->phy_config.config_req.ntn_config.params_changed = false;
++  if (ue_fab_fp_cfg_post && ue_fab_m())
++    ue_fab_fp_cfg_post(1, 0);
+   ret = pthread_mutex_unlock(&mac->if_mutex);
+   AssertFatal(!ret, "mutex failed %d\n", ret);
+ }
+@@ -2120,6 +2132,8 @@
+ void nr_rrc_mac_config_other_sib(module_id_t module_id, NR_SIB19_r17_t *sib19, int hfn, int frame, bool can_start_ra)
+ {
+   NR_UE_MAC_INST_t *mac = get_mac_inst(module_id);
++  if (ue_fab_fp_cfg_pre && ue_fab_m())
++    ue_fab_fp_cfg_pre();
+   int ret = pthread_mutex_lock(&mac->if_mutex);
+   AssertFatal(!ret, "mutex failed %d\n", ret);
+ 
+@@ -2132,6 +2146,8 @@
+   }
+   if (mac->state == UE_RECEIVING_SIB && can_start_ra)
+     mac->state = UE_PERFORMING_RA;
++  if (ue_fab_fp_cfg_post && ue_fab_m())
++    ue_fab_fp_cfg_post(1, 0);
+   ret = pthread_mutex_unlock(&mac->if_mutex);
+   AssertFatal(!ret, "mutex failed %d\n", ret);
+ }
+@@ -2958,6 +2974,8 @@
+ {
+   LOG_I(MAC,"[UE %d] Applying CellGroupConfig from gNodeB\n", module_id);
+   NR_UE_MAC_INST_t *mac = get_mac_inst(module_id);
++  if (ue_fab_fp_cfg_pre && ue_fab_m())
++    ue_fab_fp_cfg_pre();
+   int ret = pthread_mutex_lock(&mac->if_mutex);
+   AssertFatal(!ret, "mutex failed %d\n", ret);
+   AssertFatal(cell_group_config, "CellGroupConfig should not be NULL\n");
+@@ -2996,6 +3014,10 @@
+ 
+   if (!mac->dl_config_request || !mac->ul_config_request)
+     ue_init_config_request(mac, mac->frame_structure.numb_slots_frame);
++  if (ue_fab_m() && ue_fab_c6_maccfg)
++    ue_fab_c6_maccfg();
++  if (ue_fab_fp_cfg_post && ue_fab_m())
++    ue_fab_fp_cfg_post(1, 0);
+   ret = pthread_mutex_unlock(&mac->if_mutex);
+   AssertFatal(!ret, "mutex failed %d\n", ret);
+ }
+--- a/openair2/LAYER2/NR_MAC_UE/mac_defs.h
++++ b/openair2/LAYER2/NR_MAC_UE/mac_defs.h
+@@ -1,5 +1,6 @@
+ /*
+  * SPDX-License-Identifier: LicenseRef-CSSL-1.0
++ * Modified for RFSoC UE
+  */
+ 
+ /*
+@@ -395,6 +396,9 @@
+   int n_CCE;
+   int N_CCE;
+   int dai_cumul;
++  bool fb_done;
++  int dci_abs_slot;
++  bool dai_conflict;
+   int8_t delta_pucch;
+   uint32_t R;
+   uint32_t TBS;
+--- a/openair2/LAYER2/NR_MAC_UE/main_ue_nr.c
++++ b/openair2/LAYER2/NR_MAC_UE/main_ue_nr.c
+@@ -1,5 +1,6 @@
+ /*
+  * SPDX-License-Identifier: LicenseRef-CSSL-1.0
++ * Modified for RFSoC UE
+  */
+ 
+ //#include "defs.h"
+@@ -10,6 +11,7 @@
+ #include "nr_rlc/nr_rlc_oai_api.h"
+ #include "RRC/NR_UE/rrc_proto.h"
+ #include <pthread.h>
++#include "ue_lock_pi.h"
+ static NR_UE_MAC_INST_t *nr_ue_mac_inst[MAX_NUM_NR_UE_INST] = {0};
+ 
+ void send_srb0_rrc(int ue_id, const uint8_t *sdu, sdu_size_t sdu_len, void *data)
+@@ -124,7 +126,7 @@
+   mac->numerology = numerology;
+   mac->rx2tx_capability = rx2tx_capability;
+   nr_ue_init_mac(mac);
+-  int ret = pthread_mutex_init(&mac->if_mutex, NULL);
++  int ret = pthread_mutex_init(&mac->if_mutex, UE_PI_ATTR(1));
+   AssertFatal(ret == 0, "Mutex init failed\n");
+   nr_ue_mac_default_configs(mac);
+   if (IS_SA_MODE(get_softmodem_params()))
+@@ -137,7 +139,7 @@
+     initialized = true;
+   }
+ 
+-  nr_rlc_activate_srb0(instance_id, NULL, send_srb0_rrc);
++  nr_rlc_activate_srb0(instance_id, NULL, send_srb0_rrc); UE_PI_LOG(mac);
+ 
+   return nr_ue_mac_inst[instance_id];
+ }
+@@ -340,3 +342,11 @@
+   for (int i = mac->TAG_list.count; i > 0 ; i--)
+     asn_sequence_del(&mac->TAG_list, i - 1, 1);
+ }
++
++void ue_lock_pi_log(NR_UE_MAC_INST_t *mac) /* what the locks really are, read back from them */
++{
++  bool nr_rlc_clock_lock_has_pi(void), nr_rlc_lock_has_pi(void), nr_pdcp_queue_locks_have_pi(void);
++  const int want = ue_lock_pi_mask(), has = UE_PI_HAS(&mac->if_mutex) | nr_rlc_lock_has_pi() << 1 | nr_rlc_clock_lock_has_pi() << 2 | nr_pdcp_queue_locks_have_pi() << 4;
++  if (want)
++    LOG_I(NR_MAC, "[lockpi] UE_FAB_LOCK_PI=%d: priority inheritance is on for mask %d (1 MAC, 2 RLC, 4 RLC clock, 16 PDCP / RLC queues)%s\n", want, has, (want & ~8) == has ? "" : " - NOT AS ASKED");
++}
+--- a/openair2/LAYER2/NR_MAC_UE/nr_ue_procedures.c
++++ b/openair2/LAYER2/NR_MAC_UE/nr_ue_procedures.c
+@@ -1,5 +1,6 @@
+ /*
+  * SPDX-License-Identifier: LicenseRef-CSSL-1.0
++ * Modified for RFSoC UE
+  */
+ 
+ /*
+@@ -11,6 +12,7 @@
+ #include <math.h>
+ 
+ /* exe */
++#include "executables/ue_fab_hooks.h"
+ #include "executables/nr-softmodem.h"
+ 
+ /* RRC*/
+@@ -438,6 +440,100 @@
+   return cfg && cfg->resourceSetToAddModList && cfg->resourceSetToAddModList->list.array[0];
+ }
+ 
++static struct {
++  uint64_t dup, conflict, nopos, expired, fallback;
++  int last_log;
++} ackfix_st = {.last_log = -1};
++static void ackfix_report(NR_UE_MAC_INST_t *mac, frame_t frame, int slot)
++{
++  static uint64_t sum_logged;
++  const uint64_t sum = ackfix_st.dup + ackfix_st.conflict + ackfix_st.nopos + ackfix_st.expired + ackfix_st.fallback;
++  if (sum == sum_logged)
++    return;
++  const int wrap = MAX_FRAME_NUMBER * mac->frame_structure.numb_slots_frame;
++  const int now = (int)frame * mac->frame_structure.numb_slots_frame + slot;
++  if (ackfix_st.last_log >= 0 && ((now - ackfix_st.last_log) % wrap + wrap) % wrap < 100 * mac->frame_structure.numb_slots_frame)
++    return;
++  ackfix_st.last_log = now;
++  sum_logged = sum;
++  LOG_W(NR_MAC,
++        "[ackfix] %d.%d HARQ-ACK codebook repairs so far: doubled positions %lu, contradicting DCIs NACKed %lu, without position "
++        "%lu, unserved occasions closed %lu, count fallbacks %lu\n",
++        frame,
++        slot,
++        (unsigned long)ackfix_st.dup,
++        (unsigned long)ackfix_st.conflict,
++        (unsigned long)ackfix_st.nopos,
++        (unsigned long)ackfix_st.expired,
++        (unsigned long)ackfix_st.fallback);
++}
++static int ackfix_maxpos(void)
++{
++  static int v = -1;
++  if (v < 0) {
++    const char *e = getenv("UE_HARQ_ACK_MAXPOS");
++    int x = e ? atoi(e) : 0;
++    v = x > 0 ? x : 0;
++    if (v)
++      LOG_I(NR_MAC, "[ackfix] HARQ-ACK codebook capped at %d positions per PUCCH occasion (UE_HARQ_ACK_MAXPOS)\n", v);
++  }
++  return v;
++}
++int nr_ue_harq_dai_cumul(NR_UE_MAC_INST_t *mac, int harq_id, frame_t ul_frame, int ul_slot, int dai, int dci_abs, int *conflict);
++int nr_ue_harq_dai_cumul(NR_UE_MAC_INST_t *mac, int harq_id, frame_t ul_frame, int ul_slot, int dai, int dci_abs, int *conflict)
++{
++  const int num_dl_harq = get_nrofHARQ_ProcessesForPDSCH(&mac->sc_info);
++  const int spf = mac->frame_structure.numb_slots_frame;
++  const int wrap = MAX_FRAME_NUMBER * spf;
++  const int occ = (int)ul_frame * spf + ul_slot; /* frame_t is unsigned: all slot arithmetic in int */
++  const int maxpos = ackfix_maxpos();
++  dai &= 3;
++  int L = 0, L_abs = dci_abs;
++  for (int i = 0; i < num_dl_harq; i++) {
++    if (i == harq_id)
++      continue;
++    for (int c = 0; c < NR_DL_MAX_NB_CW; c++) {
++      const NR_UE_DL_HARQ_STATUS_t *h = &mac->dl_harq_info[i][c];
++      if (!h->active || h->fb_done || h->ul_frame != ul_frame || h->ul_slot != ul_slot || h->dai_cumul <= 0)
++        continue;
++      const int h_k1 = ((occ - h->dci_abs_slot) % wrap + wrap) % wrap;
++      const int h_age = ((dci_abs - h->dci_abs_slot) % wrap + wrap) % wrap;
++      if (h_age > h_k1)
++        continue; /* not before this DCI within its own K1 window: an entry of an earlier SFN cycle */
++      if (h->dai_cumul > L) {
++        L = h->dai_cumul;
++        L_abs = h->dci_abs_slot;
++      }
++    }
++  }
++  *conflict = 0;
++  if (L <= 0) {
++    if (maxpos && dai + 1 > maxpos) {
++      *conflict = 1;
++      return 0;
++    }
++    return dai + 1;
++  }
++  const int gap = ((dci_abs - L_abs) % wrap + wrap) % wrap;
++  const int v = 4 * ((L - 1) / 4) + dai + 1;
++  if (v > L) {
++    if ((v - L >= 2 && gap < v - L) || (maxpos && v > maxpos)) {
++      *conflict = 1;
++      return 0;
++    }
++    return v;
++  }
++  if (gap >= v + 4 - L && !(maxpos && v + 4 > maxpos))
++    return v + 4;
++  *conflict = 1;
++  return v;
++}
++
++static long nr_ue_k1_floor(const NR_UE_MAC_INST_t *mac, int scs)
++{
++  return GET_DURATION_RX_TO_TX(mac, scs) - (ue_fab_b6d_k1_relief ? ue_fab_b6d_k1_relief() : 0);
++}
++
+ static void set_harq_status(NR_UE_MAC_INST_t *mac,
+                             uint8_t pucch_id,
+                             uint8_t harq_id,
+@@ -478,34 +574,17 @@
+     current_harq->ul_slot %= slots_per_frame;
+   }
+   // counter DAI in DCI ranges from 0 to 3
+-  // we might have more than 4 HARQ processes to report per PUCCH
+-  // we need to keep track of how many DAI we received in a slot (dai_cumul) despite the modulo operation
+-  int highest_dai = -1;
+-  int temp_dai = dai;
+-  const int num_dl_harq = get_nrofHARQ_ProcessesForPDSCH(&mac->sc_info);
+-  for (int i = 0; i < num_dl_harq; i++) {
+-    // looking for other active HARQ processes with feedback in the same frame/slot
+-    if (i == harq_id)
+-      continue;
+-    for (int c = 0; c < 2; c++) {
+-      NR_UE_DL_HARQ_STATUS_t *harq = &mac->dl_harq_info[i][c];
+-      if (harq->active &&
+-          harq->ul_frame == current_harq->ul_frame &&
+-          harq->ul_slot == current_harq->ul_slot) {
+-        // highest_dai is the largest cumulative dai in the set of HARQ allocations for a given slot
+-        if (harq->dai_cumul > highest_dai)
+-          highest_dai = harq->dai_cumul - 1;
+-      }
+-    }
+-  }
+-
+-  current_harq->dai_cumul = temp_dai + 1;  // DAI = 0 (temp_dai) corresponds to 1st assignment and so on
+-  // if temp_dai is less or equal than cumulative highest dai for given slot
+-  // it's an indication dai was reset due to modulo 4 operation
+-  if (temp_dai <= highest_dai) {
+-    int mod4_count = (highest_dai + 1) / 4; // to take into account how many times dai wrapped up (modulo 4)
+-    current_harq->dai_cumul += (mod4_count * 4);
+-  }
++  int dai_conflict = 0;
++  current_harq->fb_done = false;
++  current_harq->dci_abs_slot = (int)frame * slots_per_frame + slot;
++  current_harq->dai_cumul = nr_ue_harq_dai_cumul(mac,
++                                                 harq_id,
++                                                 current_harq->ul_frame,
++                                                 current_harq->ul_slot,
++                                                 dai,
++                                                 current_harq->dci_abs_slot,
++                                                 &dai_conflict);
++  current_harq->dai_conflict = dai_conflict;
+   LOG_D(NR_MAC,
+         "Setting harq_status for harq_id %d, dl %d.%d, sched ul %d.%d fb time %d total dai %d\n",
+         harq_id,
+@@ -515,6 +594,28 @@
+         current_harq->ul_slot,
+         data_toul_fb,
+         current_harq->dai_cumul);
++  if (ue_fab_b6d_dci)
++    ue_fab_b6d_dci(cw_id, harq_id, data_toul_fb, current_harq->ul_frame, current_harq->ul_slot);
++}
++
++static int fpusch_served(NR_UE_MAC_INST_t *mac, int frame, int slot, int frame_tx, int slot_tx, rnti_t rnti,
++                         const nfapi_nr_ue_pusch_pdu_t *p)
++{
++  if (!(ue_fab_fp_pusch && ue_fab_m()) || get_rnti_type(mac, rnti) != TYPE_C_RNTI_)
++    return 0;
++  if (p->pusch_data.new_data_indicator && !nr_timer_is_active(&mac->time_alignment_timer))
++    return 0;
++  const bool tp_enabled = p->transform_precoding == NR_PUSCH_Config__transformPrecoder_enabled;
++  const int P_CMAX = nr_get_Pcmax(mac->p_Max, mac->nr_band, mac->frame_structure.frame_type, mac->frequency_range,
++                                  mac->current_UL_BWP->channel_bandwidth, p->qam_mod_order, false, mac->current_UL_BWP->scs,
++                                  mac->current_UL_BWP->BWPSize, tp_enabled, p->rb_size, p->rb_start); /* as nr_ue_ul_scheduler */
++  const int pid = p->pusch_data.harq_process_id;
++  const ue_fab_fp_pdu_t f = {.dl_frame = frame, .dl_slot = slot, .ul_frame = frame_tx, .ul_slot = slot_tx, .pid = pid,
++                             .ndi = mac->ul_harq_info[pid].last_ndi, .newdata = p->pusch_data.new_data_indicator,
++                             .rv = p->pusch_data.rv_index, .mcs = p->mcs_index, .qm = p->qam_mod_order,
++                             .start_symbol = p->start_symbol_index, .nr_symbols = p->nr_of_symbols, .rb_start = p->rb_start,
++                             .rb_size = p->rb_size, .tbs = p->pusch_data.tb_size, .tx_power = p->tx_power, .pcmax = P_CMAX};
++  return ue_fab_fp_pusch(&f);
+ }
+ 
+ static int nr_ue_process_dci_ul_00(NR_UE_MAC_INST_t *mac,
+@@ -578,6 +679,8 @@
+                                 NR_UL_DCI_FORMAT_0_0);
+   if (ret != 0)
+     remove_ul_config_last_item(pdu);
++  else if (fpusch_served(mac, frame, slot, frame_tx, slot_tx, dci_ind->rnti, &pdu->pusch_config_pdu))
++    remove_ul_config_last_item(pdu);
+   release_ul_config(pdu, false);
+   return ret;
+ }
+@@ -683,6 +786,8 @@
+         0);
+   if (ret != 0)
+     remove_ul_config_last_item(pdu);
++  else if (fpusch_served(mac, frame, slot, frame_tx, slot_tx, dci_ind->rnti, &pdu->pusch_config_pdu))
++    remove_ul_config_last_item(pdu);
+   release_ul_config(pdu, false);
+   return ret;
+ }
+@@ -1176,10 +1281,10 @@
+   if (rnti_type != TYPE_RA_RNTI_ && rnti_type != TYPE_SI_RNTI_) {
+     if (!get_FeedbackDisabled(mac->sc_info.downlinkHARQ_FeedbackDisabled_r17, dci->harq_pid.val)) {
+       feedback_ti = 1 + dci->pdsch_to_harq_feedback_timing_indicator.val + ntn_ue_koffset;
+-      AssertFatal(feedback_ti >= GET_DURATION_RX_TO_TX(mac, dlsch_pdu->SubcarrierSpacing),
++      AssertFatal(feedback_ti >= nr_ue_k1_floor(mac, dlsch_pdu->SubcarrierSpacing),
+                   "PDSCH to HARQ feedback time (%d) needs to be higher than DURATION_RX_TO_TX (%ld).\n",
+                   feedback_ti,
+-                  GET_DURATION_RX_TO_TX(mac, dlsch_pdu->SubcarrierSpacing));
++                  nr_ue_k1_floor(mac, dlsch_pdu->SubcarrierSpacing));
+       // set the harq status at MAC for feedback
+       const int tpc[] = {-1, 0, 1, 3};
+       set_harq_status(mac,
+@@ -1476,11 +1581,11 @@
+   const int tpc[] = {-1, 0, 1, 3};
+   if (!get_FeedbackDisabled(mac->sc_info.downlinkHARQ_FeedbackDisabled_r17, dci->harq_pid.val)) {
+     feedback_ti = pucch_Config->dl_DataToUL_ACK->list.array[dci->pdsch_to_harq_feedback_timing_indicator.val][0] + ntn_ue_koffset;
+-    AssertFatal(feedback_ti >= GET_DURATION_RX_TO_TX(mac, dlsch_pdu->SubcarrierSpacing),
++    AssertFatal(feedback_ti >= nr_ue_k1_floor(mac, dlsch_pdu->SubcarrierSpacing),
+                 "PDSCH to HARQ feedback time (%d) needs to be higher than DURATION_RX_TO_TX (%ld). Min feedback time set in config "
+                 "file (min_rxtxtime).\n",
+                 feedback_ti,
+-                GET_DURATION_RX_TO_TX(mac, dlsch_pdu->SubcarrierSpacing));
++                nr_ue_k1_floor(mac, dlsch_pdu->SubcarrierSpacing));
+   }
+ 
+ 
+@@ -1675,6 +1780,8 @@
+     int ssb_index = l1_measurements->ssb_index;
+     mac->ssb_measurements[ssb_index].ssb_rsrp_dBm = l1_measurements->rsrp_dBm;
+     mac->ssb_measurements[ssb_index].ssb_sinr_dB = l1_measurements->sinr_dB;
++    if (ue_fab_fp_pl && ue_fab_m())
++      ue_fab_fp_pl(mac, frame, slot);
+   } else if (csi_meas) {
+     mac->csirs_measurements.rsrp_dBm = l1_measurements->rsrp_dBm;
+     mac->csirs_measurements.i_1_1 = l1_measurements->i_1_1;
+@@ -1697,6 +1804,11 @@
+   return initial_pucch_resource[idx];
+ }
+ 
++/* the RI / i2 (sent, measured) / CQI of the last RI-PMI-CQI payload built (get_csirs_RI_PMI_CQI_payload); callers
++  hold mac->if_mutex (as usfix_st) */
++static struct {
++  int valid, ri, i2, i2_meas, cqi;
++} tblog_csi;
+ int nr_ue_configure_pucch(NR_UE_MAC_INST_t *mac,
+                            int slot,
+                            frame_t frame,
+@@ -1749,6 +1861,8 @@
+     pucch_pdu->time_domain_occ_idx = 0;
+     // Only HARQ transmitted in default PUCCH
+     pucch_pdu->mcs = get_pucch0_mcs(pucch->n_harq, 0, pucch->ack_payload, 0);
++    if (ue_fab_fack_f0)
++      ue_fab_fack_f0(frame, slot, pucch->n_harq, 0, pucch->ack_payload, 0);
+     pucch_pdu->payload = pucch->ack_payload;
+     pucch_pdu->n_bit = 1;
+   } else if (pucch->pucch_resource != NULL) {
+@@ -1800,6 +1914,8 @@
+         pucch_pdu->nr_of_symbols = pucchres->format.choice.format0->nrofSymbols;
+         pucch_pdu->start_symbol_index = pucchres->format.choice.format0->startingSymbolIndex;
+         pucch_pdu->mcs = get_pucch0_mcs(pucch->n_harq, pucch->n_sr, pucch->ack_payload, pucch->sr_payload);
++        if (ue_fab_fack_f0)
++          ue_fab_fack_f0(frame, slot, pucch->n_harq, pucch->n_sr, pucch->ack_payload, pucch->sr_payload);
+         break;
+       case NR_PUCCH_Resource__format_PR_format1 :
+         pucch_pdu->format_type = 1;
+@@ -1897,6 +2013,16 @@
+         return -1;
+     }
+ 
++    /* a PUCCH occasion that carries CSI, as built here (HARQ bits, SR, CSI part 1 + the RI / i2 / CQI of the last
++      RI-PMI-CQI payload). The glue returns at once when off */
++    if (ue_fab_tblog_uci && pucch->csi_payload.p1_bits > 0) {
++      ue_fab_tblog_uci(frame, slot, pucch_pdu->format_type, pucch->n_harq, pucch->ack_payload, pucch->n_sr, pucch->sr_payload,
++                       pucch->csi_payload.p1_bits, pucch->csi_payload.part1_payload, tblog_csi.valid ? tblog_csi.ri : -1,
++                       tblog_csi.valid ? tblog_csi.i2 : -1, tblog_csi.valid ? tblog_csi.i2_meas : -1,
++                       tblog_csi.valid ? tblog_csi.cqi : -1);
++      tblog_csi.valid = 0;
++    }
++
+     int sum_delta_pucch = get_sum_delta_pucch(mac, slot, frame);
+ 
+     pucch_pdu->pucch_tx_power = get_pucch_tx_power_ue(mac,
+@@ -2439,72 +2565,131 @@
+ 
+   const int num_dl_harq = get_nrofHARQ_ProcessesForPDSCH(&mac->sc_info);
+   int res_ind = -1;
++  if (ue_fab_fack_cb_begin)
++    ue_fab_fack_cb_begin(frame, slot);
++
++  const int ackfix_spf = mac->frame_structure.numb_slots_frame;
++  const int ackfix_wrap = MAX_FRAME_NUMBER * ackfix_spf;
++  const int ackfix_now = (int)frame * ackfix_spf + slot;
++  NR_UE_DL_HARQ_STATUS_t *ackfix_last = NULL, *ackfix_first = NULL;
++  int ackfix_last_age = ackfix_wrap;
++  for (int code_word = 0; code_word < NR_DL_MAX_NB_CW; code_word++) {
++    for (int dl_harq_pid = 0; dl_harq_pid < num_dl_harq; dl_harq_pid++) {
++      NR_UE_DL_HARQ_STATUS_t *h = &mac->dl_harq_info[dl_harq_pid][code_word];
++      if (!h->active || h->fb_done)
++        continue;
++      const int occ = (int)h->ul_frame * ackfix_spf + h->ul_slot; /* frame_t is unsigned: int first */
++      const int occ_age = ((ackfix_now - occ) % ackfix_wrap + ackfix_wrap) % ackfix_wrap;
++      if (occ_age > 0 && occ_age < ackfix_wrap / 2) {
++        h->fb_done = true;
++        ackfix_st.expired++;
++        continue;
++      }
++      if (occ_age != 0 || h->dai_conflict || h->dai_cumul <= 0 || h->dai_cumul > (two_transport_blocks ? 16 : 32)
++          || code_word >= number_of_code_word || get_FeedbackDisabled(mac->sc_info.downlinkHARQ_FeedbackDisabled_r17, dl_harq_pid))
++        continue; /* only entries whose bits this PUCCH carries can choose its resource */
++      const int dci_age = ((ackfix_now - h->dci_abs_slot) % ackfix_wrap + ackfix_wrap) % ackfix_wrap;
++      if (dci_age < ackfix_last_age || (dci_age == ackfix_last_age && h->dai_cumul > ackfix_last->dai_cumul)) {
++        ackfix_last_age = dci_age;
++        ackfix_last = h;
++      }
++    }
++  }
++  if (ackfix_last)
++    res_ind = ackfix_last->pucch_resource_indicator;
++  const int ackfix_maxidx = two_transport_blocks ? 16 : 32; /* o_ACK bits: 2 per position with two TBs */
++  bool ackfix_suspect[NR_DL_MAX_NB_CW][NR_MAX_HARQ_PROCESSES] = {{false}};
++  int ackfix_common = -1; /* any HARQ fixed on Table 9.2.1-1 keeps the whole occasion common (as before) */
+ 
+   /* look for dl acknowledgment which should be done on current uplink slot */
+   for (int code_word = 0; code_word < number_of_code_word; code_word++) {
+     for (int dl_harq_pid = 0; dl_harq_pid < num_dl_harq; dl_harq_pid++) {
+       NR_UE_DL_HARQ_STATUS_t *current_harq = &mac->dl_harq_info[dl_harq_pid][code_word];
+-      if (current_harq->active) {
+-        LOG_D(PHY, "HARQ pid %d is active for %d.%d\n",
+-              dl_harq_pid, current_harq->ul_frame, current_harq->ul_slot);
+-        /* check if current tx slot should transmit downlink acknowlegment */
+-        if (current_harq->ul_frame == frame && current_harq->ul_slot == slot) {
+-          if (res_ind != -1 && res_ind != current_harq->pucch_resource_indicator)
+-            LOG_E(NR_MAC,
+-                  "Value of pucch_resource_indicator %d not matching with what set before %d (Possibly due to a false DCI) \n",
+-                  current_harq->pucch_resource_indicator,
+-                  res_ind);
+-          else {
+-            if (!current_harq->ack_received)
+-              LOG_E(NR_MAC, "DLSCH ACK/NACK reporting initiated for harq pid %d before DLSCH decoding completed\n", dl_harq_pid);
+-
+-            if (get_FeedbackDisabled(mac->sc_info.downlinkHARQ_FeedbackDisabled_r17, dl_harq_pid)) {
+-              LOG_W(NR_MAC, "skipping DLSCH ACK/NACK reporting for harq pid %d\n", dl_harq_pid);
+-              current_harq->active = false;
+-              current_harq->ack_received = false;
+-              continue;
+-            }
+-
+-            if (current_harq->dai_cumul == 0) {
+-              LOG_E(NR_MAC,"PUCCH Downlink DAI is invalid\n");
+-              return false;
+-            } else if (current_harq->dai_cumul > dai_max) {
+-              dai_max = current_harq->dai_cumul;
+-            }
+-
+-            number_harq_feedback++;
+-            int dai_index = current_harq->dai_cumul - 1;
+-            if (current_harq->ack_received) {
+-              ack_data[code_word][dai_index] = current_harq->ack;
+-              current_harq->active = false;
+-              current_harq->ack_received = false;
+-            } else {
+-              ack_data[code_word][dai_index] = 0;
+-            }
+-            dai[code_word][dai_index] = (dai_index % 4) + 1; // value between 1 and 4
+-            int temp_ind = current_harq->pucch_resource_indicator;
+-            AssertFatal(res_ind == -1 || res_ind == temp_ind,
+-                        "Current resource index %d does not match with previous resource index %d\n",
+-                        temp_ind,
+-                        res_ind);
+-            res_ind = temp_ind;
+-            pucch->harq_ack_pucch_res_ind = temp_ind;
+-            pucch->n_CCE = current_harq->n_CCE;
+-            pucch->N_CCE = current_harq->N_CCE;
+-            // Collect 9.2.1 set index for this occasion, all common HARQs must agree
+-            if (current_harq->pucch_ResourceCommon >= 0) {
+-              AssertFatal(occasion_pucch_ResourceCommon < 0 || occasion_pucch_ResourceCommon == current_harq->pucch_ResourceCommon,
+-                          "mixed occasion pucch_ResourceCommon %d vs %d\n",
+-                          occasion_pucch_ResourceCommon,
+-                          current_harq->pucch_ResourceCommon);
+-              occasion_pucch_ResourceCommon = current_harq->pucch_ResourceCommon;
+-            }
+-            LOG_D(NR_MAC,"%4d.%2d Sent %d ack on harq pid %d\n", frame, slot, current_harq->ack, dl_harq_pid);
+-          }
++      if (!current_harq->active || current_harq->fb_done || current_harq->ul_frame != frame || current_harq->ul_slot != slot)
++        continue;
++      LOG_D(PHY, "HARQ pid %d is active for %d.%d\n", dl_harq_pid, current_harq->ul_frame, current_harq->ul_slot);
++      current_harq->fb_done = true;
++      if (get_FeedbackDisabled(mac->sc_info.downlinkHARQ_FeedbackDisabled_r17, dl_harq_pid)) {
++        LOG_W(NR_MAC, "skipping DLSCH ACK/NACK reporting for harq pid %d\n", dl_harq_pid);
++        current_harq->active = false;
++        current_harq->ack_received = false;
++        continue;
++      }
++      int fack_r = 0, fack_ack = 0;
++      if (!current_harq->ack_received && ue_fab_fack_cb_claim)
++        fack_r = ue_fab_fack_cb_claim(frame, slot, code_word, dl_harq_pid, &fack_ack);
++      if (!current_harq->ack_received && !fack_r)
++        LOG_E(NR_MAC, "DLSCH ACK/NACK reporting initiated for harq pid %d before DLSCH decoding completed\n", dl_harq_pid);
++      const int ack = current_harq->ack_received ? current_harq->ack : fack_r == 2 ? fack_ack : 0;
++      if (current_harq->ack_received) {
++        current_harq->active = false;
++        current_harq->ack_received = false;
++      }
++      if (current_harq->dai_conflict && current_harq->dai_cumul <= 0) {
++        ackfix_st.nopos++; /* an impossible counter jump: no position, the codebook does not grow for it */
++        continue;
++      }
++      if (current_harq->dai_cumul <= 0 || current_harq->dai_cumul > ackfix_maxidx) {
++        LOG_E(NR_MAC, "PUCCH Downlink DAI is invalid (%d), harq pid %d skipped\n", current_harq->dai_cumul, dl_harq_pid);
++        continue; /* OAI returned false here: no HARQ bit at all */
++      }
++      if (!ackfix_first)
++        ackfix_first = current_harq;
++      if (current_harq->pucch_ResourceCommon >= 0) {
++        if (ackfix_common >= 0 && ackfix_common != current_harq->pucch_ResourceCommon)
++          LOG_E(NR_MAC, "mixed occasion pucch_ResourceCommon %d vs %d (kept the first)\n", ackfix_common, current_harq->pucch_ResourceCommon);
++        else
++          ackfix_common = current_harq->pucch_ResourceCommon;
++      }
++      if (res_ind == -1)
++        res_ind = current_harq->pucch_resource_indicator;
++      bool suspect = current_harq->dai_conflict;
++      if (current_harq->pucch_resource_indicator != res_ind) {
++        LOG_W(NR_MAC,
++              "Value of pucch_resource_indicator %d not matching the last DCI's %d (Possibly due to a false DCI): NACK at its "
++              "position\n",
++              current_harq->pucch_resource_indicator,
++              res_ind);
++        suspect = true;
++      }
++      if (current_harq->dai_cumul > dai_max)
++        dai_max = current_harq->dai_cumul;
++      const int dai_index = current_harq->dai_cumul - 1;
++      if (dai[code_word][dai_index] == 0) {
++        number_harq_feedback++;
++        dai[code_word][dai_index] = (dai_index % 4) + 1; // value between 1 and 4
++        ack_data[code_word][dai_index] = suspect ? 0 : ack;
++        ackfix_suspect[code_word][dai_index] = suspect;
++        if (fack_r == 1 && !suspect && ue_fab_fack_cb_pos)
++          ue_fab_fack_cb_pos(frame, slot, two_transport_blocks ? 2 * dai_index + code_word : dai_index);
++      } else {
++        const int fack_idx = two_transport_blocks ? 2 * dai_index + code_word : dai_index;
++        if (ackfix_suspect[code_word][dai_index] && !suspect) {
++          if (fack_r == 1 && ue_fab_fack_cb_pos)
++            ue_fab_fack_cb_pos(frame, slot, fack_idx); /* the earlier claim was suspect (never bound): this one counts */
++        } else if (ackfix_suspect[code_word][dai_index] || !suspect) {
++          if (ue_fab_fack_cb_drop)
++            ue_fab_fack_cb_drop(frame, slot, fack_idx); /* two clean or two suspect claims: NACK, never bound */
++        }
++        ackfix_st.dup++;
++        if (ackfix_suspect[code_word][dai_index] && !suspect) {
++          ack_data[code_word][dai_index] = ack;
++          ackfix_suspect[code_word][dai_index] = false;
++        } else if (!(!ackfix_suspect[code_word][dai_index] && suspect)) {
++          ack_data[code_word][dai_index] = 0;
+         }
+       }
++      ackfix_st.conflict += suspect;
++      LOG_D(NR_MAC, "%4d.%2d Sent %d ack on harq pid %d\n", frame, slot, ack, dl_harq_pid);
+     }
+   }
++  NR_UE_DL_HARQ_STATUS_t *ackfix_res = ackfix_last ? ackfix_last : ackfix_first;
++  if (ackfix_res) {
++    pucch->harq_ack_pucch_res_ind = res_ind;
++    pucch->n_CCE = ackfix_res->n_CCE;
++    pucch->N_CCE = ackfix_res->N_CCE;
++  }
++  occasion_pucch_ResourceCommon = ackfix_common;
+ 
+   /* no any ack to transmit */
+   if (number_harq_feedback == 0) {
+@@ -2533,7 +2718,7 @@
+   uint32_t V_temp = 0;
+   uint32_t V_temp2 = 0;
+   int O_ACK = 0;
+-  uint8_t o_ACK = 0;
++  uint32_t o_ACK = 0;
+   int O_bit_number_cw0 = 0;
+   int O_bit_number_cw1 = 0;
+ 
+@@ -2575,9 +2760,13 @@
+   }
+ 
+   if (number_harq_feedback != O_ACK) {
+-    LOG_E(MAC,"PUCCH Error for number of bits for acknowledgment\n");
+-    return false;
+-  }
++    LOG_E(MAC, "PUCCH Error for number of bits for acknowledgment (%d vs O_ACK %d): sending O_ACK bits\n", number_harq_feedback, O_ACK);
++    ackfix_st.fallback++;
++    number_harq_feedback = O_ACK;
++  }
++  ackfix_report(mac, frame, slot);
++  if (ue_fab_fack_cb_end)
++    ue_fab_fack_cb_end(frame, slot, number_harq_feedback, two_transport_blocks);
+ 
+   NR_PUCCH_Config_t *pucch_Config = current_UL_BWP ? current_UL_BWP->pucch_Config : NULL;
+   // Any HARQ on 9.2.1 keeps the whole occasion on Table 9.2.1-1 (PRI/set at DCI)
+@@ -3046,6 +3235,54 @@
+   return ((uint16_t)i_1_1 << (bits_12 + bits_13)) | ((uint16_t)i_1_2 << bits_13) | (uint16_t)i_1_3;
+ }
+ 
++#include <time.h>
++static int usfix_mode = -1; /* -1 = not read yet; every caller holds mac->if_mutex (NR_IF_Module.c UL / DL indications) */
++static struct { /* per built payload: a slot whose payload is built twice (nr_ue_scheduler.c) counts twice */
++  uint64_t reports, changed, i2[4];
++  time_t last_log;
++} usfix_st;
++static bool usfix_pmi_fixed(void)
++{
++  if (usfix_mode < 0) {
++    const char *e = getenv("UE_CSI_PMI_FIXED");
++    int m = 0;
++    if (e && !strcmp(e, "1"))
++      m = 1;
++    else if (e && *e && strcmp(e, "0"))
++      LOG_E(NR_MAC, "[usfix] UE_CSI_PMI_FIXED=%s is neither 0 nor 1: off (measured PMI)\n", e);
++    LOG_I(NR_MAC,
++          "[usfix] CSI report PMI %s (UE_CSI_PMI_FIXED=%s)\n",
++          m ? "fixed to 0 (every i1 / i2 bit 0; shift-safe RI)" : "as measured (OAI)",
++          e ? e : "unset");
++    usfix_mode = m;
++  }
++  return usfix_mode == 1;
++}
++static void usfix_report(uint8_t ri, uint16_t x1, uint8_t x2, uint8_t cqi)
++{
++  usfix_st.reports++;
++  usfix_st.changed += (x1 != 0 || x2 != 0);
++  usfix_st.i2[x2 & 3]++;
++  struct timespec now;
++  clock_gettime(CLOCK_MONOTONIC, &now);
++  if (usfix_st.reports > 1 && now.tv_sec - usfix_st.last_log < 10)
++    return;
++  usfix_st.last_log = now.tv_sec;
++  LOG_I(NR_MAC,
++        "[usfix] CSI reports sent with PMI 0 so far %lu, measured PMI not 0 in %lu (measured i2 0/1/2/3: %lu/%lu/%lu/%lu); "
++        "last: RI %d CQI %d measured X1 %u i2 %u\n",
++        (unsigned long)usfix_st.reports,
++        (unsigned long)usfix_st.changed,
++        (unsigned long)usfix_st.i2[0],
++        (unsigned long)usfix_st.i2[1],
++        (unsigned long)usfix_st.i2[2],
++        (unsigned long)usfix_st.i2[3],
++        ri + 1,
++        cqi,
++        x1,
++        x2);
++}
++
+ static nfapi_nr_ue_csi_payload_t get_csirs_RI_PMI_CQI_payload(NR_UE_MAC_INST_t *mac,
+                                                               const struct NR_CSI_ReportConfig *csi_reportconfig,
+                                                               const NR_CSI_ResourceConfigId_t csi_ResourceConfigId,
+@@ -3086,9 +3323,16 @@
+       int padding_bitlen = 0;
+ 
+       // Reconstruct X1 from the separate i_1,1 / i_1,2 / i_1,3 fields; X2 is just i_2.
+-      const uint16_t pmi_x1 =
++      const uint16_t usfix_x1 =
+           pack_pmi_x1(pmi_x1_bitlen, mac->csirs_measurements.i_1_1, mac->csirs_measurements.i_1_2, mac->csirs_measurements.i_1_3);
+-      const uint8_t pmi_x2 = mac->csirs_measurements.i_2;
++      const uint8_t usfix_x2 = mac->csirs_measurements.i_2;
++      const bool usfix = usfix_pmi_fixed();
++      const uint16_t pmi_x1 = usfix ? 0 : usfix_x1;
++      const uint8_t pmi_x2 = usfix ? 0 : usfix_x2;
++      if (usfix)
++        usfix_report(ri, usfix_x1, usfix_x2, mac->csirs_measurements.cqi);
++      tblog_csi.valid = 1; /* what this payload carries */
++      tblog_csi.ri = ri, tblog_csi.i2 = pmi_x2, tblog_csi.i2_meas = usfix_x2, tblog_csi.cqi = mac->csirs_measurements.cqi;
+ 
+       // TODO: Improvements will be needed to cri_bitlen>0 and pmi_x1_bitlen>0
+       if (mapping_type == ON_PUSCH) {
+@@ -3546,6 +3790,8 @@
+   EXTRACT_DCI_ITEM(dci_pdu_rel15->rv, 2);
+   // System information indicator 1 bit
+   EXTRACT_DCI_ITEM(dci_pdu_rel15->system_info_indicator, 1);
++  if (ue_fab_si_stash)
++    ue_fab_si_stash(dci_pdu_rel15->system_info_indicator);
+   return dci_pdu_rel15->system_info_indicator;
+ }
+ 
+@@ -3978,6 +4224,11 @@
+   return format;
+ }
+ 
++int nr_ue_fp_extract(void *macv, int nfapi_fmt, int size, uint16_t rnti, int ss_type, const uint8_t *payload, int slot)
++{
++  return nr_extract_dci_info((NR_UE_MAC_INST_t *)macv, nfapi_fmt, size, rnti, ss_type, payload, slot);
++}
++
+ nr_dci_format_t nr_ue_process_dci_indication_pdu(NR_UE_MAC_INST_t *mac, frame_t frame, int slot, fapi_nr_dci_indication_pdu_t *dci)
+ {
+   const nr_rnti_type_t rnti_type = get_rnti_type(mac, dci->rnti);
+--- a/openair2/LAYER2/NR_MAC_UE/nr_ue_scheduler.c
++++ b/openair2/LAYER2/NR_MAC_UE/nr_ue_scheduler.c
+@@ -1,5 +1,6 @@
+ /*
+  * SPDX-License-Identifier: LicenseRef-CSSL-1.0
++ * Modified for RFSoC UE
+  */
+ 
+ /*
+@@ -17,6 +18,8 @@
+ #include "NR_MAC_COMMON/nr_mac.h"
+ #include "NR_MAC_COMMON/nr_mac_common.h"
+ #include "NR_MAC_UE/mac_proto.h"
++#include "executables/ue_fab_hooks.h" /* (RA hold) */
++#include <time.h>
+ 
+ /* utils */
+ #include "assertions.h"
+@@ -126,6 +129,8 @@
+     memset(&mac->ul_harq_info[k], 0, sizeof(*mac->ul_harq_info));
+     mac->ul_harq_info[k].last_ndi = -1; // initialize to invalid value
+   }
++  if (ue_fab_fp_harq_flush && ue_fab_m())
++    ue_fab_fp_harq_flush();
+ }
+ 
+ void handle_time_alignment_timer_expired(NR_UE_MAC_INST_t *mac)
+@@ -1467,7 +1472,7 @@
+     NR_LC_SCHEDULING_INFO *lc_sched_info = get_scheduling_info_from_lcid(mac, lcid);
+     if (b > 0)
+       LOG_D(NR_MAC, "[UE %d] LCID %d has %d bytes to transmit at sfn %d.%d\n", mac->ue_id, lcid, b, frameP, slotP);
+-    lc_sched_info->LCID_buffer_remain = b;
++    lc_sched_info->LCID_buffer_remain = b + (ue_fab_fp_staged && ue_fab_m() ? ue_fab_fp_staged(lcid) : 0);
+   }
+ }
+ 
+@@ -1697,6 +1702,8 @@
+                                   const PUCCH_sched_t *pucch,
+                                   NR_UE_UL_BWP_t *current_UL_BWP)
+ {
++  if (ue_fab_b6d_in_pass && ue_fab_b6d_in_pass())
++    return false;
+   fapi_nr_ul_config_request_pdu_t *ulcfg_pdu = lockGet_ul_iterator(mac, frame_tx, slot_tx);
+   if (!ulcfg_pdu)
+     return NULL;
+@@ -1906,6 +1913,93 @@
+   }
+ }
+ 
++int nr_ue_b6d_pucch_pass(int mod_id, int frame, int slot, void *outv, int cap, ue_fab_b6d_pass_info_t *info)
++{
++  fapi_nr_ul_config_pucch_pdu *out = outv; /* plain types: the prototype is in ue_fab_hooks.h (stdint only) */
++  NR_UE_MAC_INST_t *mac = get_mac_inst(mod_id);
++  int n = 0;
++  info->other = 0, info->pusch_s = 0, info->pusch_l = 0;
++  struct timespec t0, t1;
++  clock_gettime(CLOCK_MONOTONIC, &t0);
++  int ret = pthread_mutex_lock(&mac->if_mutex);
++  AssertFatal(!ret, "mutex failed %d\n", ret);
++  clock_gettime(CLOCK_MONOTONIC, &t1);
++  info->ifm_ns = (int64_t)(t1.tv_sec - t0.tv_sec) * 1000000000 + (t1.tv_nsec - t0.tv_nsec);
++  if (is_ul_slot(slot, &mac->frame_structure) && mac->state >= UE_PERFORMING_RA && mac->state < UE_DETACHING) {
++    nr_ue_pucch_scheduler(mac, frame, slot);
++    if (ue_fab_b6d_pass_decided)
++      ue_fab_b6d_pass_decided(frame, slot); /* under if_mutex: a Msg4 TB delivered from now on gets no ra_pucch */
++    fapi_nr_ul_config_request_pdu_t *p = lockGet_ul_iterator(mac, frame, slot);
++    if (p) {
++      int left = 0;
++      for (; p->pdu_type != FAPI_NR_END; p++) {
++        if (p->pdu_type == FAPI_NR_UL_CONFIG_TYPE_PUCCH) {
++          if (n < cap)
++            out[n] = p->pucch_config_pdu;
++          n++;
++          p->pdu_type = FAPI_NR_UL_CONFIG_TYPE_DONE;
++        } else if (p->pdu_type != FAPI_NR_UL_CONFIG_TYPE_DONE) {
++          if (p->pdu_type == FAPI_NR_UL_CONFIG_TYPE_PUSCH && info->pusch_l == 0)
++            info->pusch_s = p->pusch_config_pdu.start_symbol_index, info->pusch_l = p->pusch_config_pdu.nr_of_symbols;
++          left++;
++        }
++      }
++      info->other = left;
++      release_ul_config(p, left == 0);
++    }
++  }
++  ret = pthread_mutex_unlock(&mac->if_mutex);
++  AssertFatal(!ret, "mutex failed %d\n", ret);
++  return n;
++}
++
++int nr_ue_fp_pull(void *macv, int lcid, uint8_t *buf, int max)
++{
++  NR_UE_MAC_INST_t *mac = macv;
++  NR_LC_SCHEDULING_INFO *sched_info = get_scheduling_info_from_lcid(mac, lcid);
++  const uint16_t n = nr_mac_rlc_data_req(mac->ue_id, mac->ue_id, false, lcid, max, (char *)buf);
++  sched_info->Bj -= n;
++  return n;
++}
++void nr_ue_fp_ce_sent(int mod_id, int bsr_type, int phr)
++{
++  NR_UE_MAC_INST_t *mac = get_mac_inst(mod_id);
++  NR_UE_SCHEDULING_INFO *sched_info = &mac->scheduling_info;
++  if (bsr_type != 0) {
++    /* OAI's nr_ue_get_sdu runs nr_update_bsr first for EVERY TB it builds (a regular BSR is triggered whenever an LC has
++      an LCG: regularBSR_trigger_lcid = the first such LC, its sr-DelayTimer rule). A board-built TB never ran it,
++      so the field kept the value of OAI's last own build - 0 after a MAC reset when OAI built no C-RNTI PUSCH (K2
++      < rx2tx): the SR was then never cancelled. Same call, same state as OAI's */
++    uint32_t lcg_bytes[NR_MAX_NUM_LCGID] = {0};
++    nr_update_bsr(mac, lcg_bytes);
++    nr_timer_start(&sched_info->retxBSR_Timer);
++    if (bsr_type != 3 && bsr_type != 4)
++      nr_timer_start(&sched_info->periodicBSR_Timer);
++    /* 38.321 5.4.4 - a pending SR is cancelled by a MAC PDU with a Long or Short BSR (the status up to the last trigger);
++      a TRUNCATED BSR (types 3 / 4) does not cancel it. OAI v3 cancels on any BSR; for a board-built TB we follow
++      38.321: at
++      K2 = 2 the gNB answers an SR with a 3-byte S-slot TB, and with data in 2 LCGs that TB holds only an EMPTY long truncated
++      BSR (OAI's writer; the gNB then estimates 0 bytes) - cancelling there would loop SR -> 3-byte grant forever with no data
++      and no RA; keeping the SR pending reaches sr-TransMax and the RA recovers (as live) */
++    if ((bsr_type == 1 || bsr_type == 2) && sched_info->regularBSR_trigger_lcid > 0) {
++      nr_lcordered_info_t *lc_info = get_lc_info_from_lcid(mac, sched_info->regularBSR_trigger_lcid);
++      if (lc_info && lc_info->sr_id >= 0 && lc_info->sr_id < NR_MAX_SR_ID) {
++        nr_sr_info_t *sr = &sched_info->sr_info[lc_info->sr_id];
++        sr->pending = false;
++        sr->counter = 0;
++        nr_timer_stop(&sr->prohibitTimer);
++      }
++    }
++  }
++  if (phr) {
++    nr_phr_info_t *phr_info = &sched_info->phr_info;
++    phr_info->PathlossLastValue = compute_nr_SSB_PL(mac);
++    nr_timer_start(&phr_info->periodicPHR_Timer);
++    nr_timer_start(&phr_info->prohibitPHR_Timer);
++    phr_info->phr_reporting = 0;
++  }
++}
++
+ static void nr_ue_fill_phr(NR_UE_MAC_INST_t *mac,
+                            NR_SINGLE_ENTRY_PHR_MAC_CE *phr,
+                            float P_CMAX,
+@@ -2429,6 +2523,8 @@
+                           bool *BSRsent)
+ {
+   NR_UE_MAC_CE_INFO mac_ce_info;
++  if (ue_fab_ul2s_pre && ue_fab_m())
++    ue_fab_ul2s_pre(mac, frame, slot);
+ 
+   // in the first run all the lc are allocated as per bj and prioritized bit rate but in subsequent runs, no need to consider
+   // bj and prioritized bit rate but just consider priority
+@@ -2557,6 +2653,8 @@
+   LOG_I(NR_MAC, "MAC PDU %ld bytes\n", mac_ce_info.cur_ptr - ulsch_buffer);
+   log_dump(NR_MAC, ulsch_buffer, buflen, LOG_DUMP_CHAR, "\n");
+ #endif
++  if (ue_fab_ul2s_post && ue_fab_m())
++    ue_fab_ul2s_post(mac, frame, slot, ulsch_buffer, buflen, tx_power, P_CMAX);
+ 
+   return true; // success if we got at least one sdu
+ }
+@@ -2568,7 +2666,8 @@
+   slot_t slot_tx = ul_info->slot;
+   RA_config_t *ra = &mac->ra;
+ 
+-  if (mac->state == UE_PERFORMING_RA && ra->ra_state == nrRA_UE_IDLE) {
++  if (mac->state == UE_PERFORMING_RA && ra->ra_state == nrRA_UE_IDLE
++      && !(ue_fab_ra_hold && ue_fab_m() && ue_fab_ra_hold(frame_tx, slot_tx))) {
+     init_RA(mac);
+     // perform the Random Access Resource selection procedure (see clause 5.1.2 and .2a)
+     ra_resource_selection(mac);
+@@ -2646,7 +2745,12 @@
+                                       tp_enabled,
+                                       pdu->rb_size,
+                                       pdu->rb_start);
+-            if (nr_ue_get_sdu(mac, frame_tx, slot_tx, ulsch_input_buffer, TBS_bytes, tx_power, P_CMAX, &BSRsent)) {
++            const int fp_tb = ue_fab_fp_tb && ue_fab_m() && mac->state == UE_CONNECTED
++                                  ? ue_fab_fp_tb(mac, frame_tx, slot_tx, pdu->pusch_data.harq_process_id, TBS_bytes, ulsch_input_buffer)
++                                  : 0;
++            if (fp_tb < 0)
++              ulcfg_pdu->pdu_type = FAPI_NR_UL_CONFIG_TYPE_DONE;
++            else if (fp_tb > 0 || nr_ue_get_sdu(mac, frame_tx, slot_tx, ulsch_input_buffer, TBS_bytes, tx_power, P_CMAX, &BSRsent)) {
+               pdu->tx_request_body.fapiTxPdu = ulsch_input_buffer;
+               pdu->tx_request_body.pdu_length = TBS_bytes;
+               number_of_pdus++;
+@@ -2684,7 +2788,8 @@
+     release_ul_config(ulcfg_pdu, false);
+   }
+ 
+-  if(mac->state >= UE_PERFORMING_RA && mac->state < UE_DETACHING)
++  if (mac->state >= UE_PERFORMING_RA && mac->state < UE_DETACHING
++      && (!ue_fab_b6d_main_pucch || ue_fab_b6d_main_pucch(frame_tx, slot_tx)))
+     nr_ue_pucch_scheduler(mac, frame_tx, slot_tx);
+ 
+   if (mac->if_module != NULL && mac->if_module->scheduled_response != NULL) {
+@@ -2697,6 +2802,8 @@
+     mac->if_module->scheduled_response(&scheduled_response);
+   }
+ 
++  if (ue_fab_fp_bsrsent && ue_fab_m() && ue_fab_fp_bsrsent(frame_tx, slot_tx))
++    BSRsent = true;
+   if(mac->state == UE_CONNECTED)
+     nr_update_sr(mac, BSRsent);
+   // Global variables implicit logic
+@@ -2728,6 +2835,8 @@
+       nr_timer_start(&sched_info->Bj_timer);
+     }
+   }
++  if (ue_fab_fp_stage && ue_fab_m())
++    ue_fab_fp_stage(mac, frame_tx, slot_tx);
+ }
+ 
+ static void get_pusch_frame_slot(const int current_frame,
+@@ -2782,13 +2891,16 @@
+ 
+     get_pusch_frame_slot(current_frame, current_slot, k2, delta, slots_per_frame, frame_tx, slot_tx);
+   } else {
+-    AssertFatal(k2 >= GET_DURATION_RX_TO_TX(mac, mu),
+-                "Slot offset K2 (%ld) needs to be higher than DURATION_RX_TO_TX (%ld). Please set min_rxtxtime at least to %ld in "
+-                "gNB config file or gNBs.[0].min_rxtxtime=%ld via command line.\n",
+-                k2,
+-                GET_DURATION_RX_TO_TX(mac, mu),
+-                GET_DURATION_RX_TO_TX(mac, mu),
+-                GET_DURATION_RX_TO_TX(mac, mu));
++    /* RFSoC UE: OAI's gNB gives its mixed-slot allocation k2 = 5 whatever min_rxtxtime says, and the stock UE aborts on
++      it. Skip such a grant instead (the gNB sees DTX and retransmits in a full UL slot). */
++    if (k2 >= 0 && k2 < GET_DURATION_RX_TO_TX(mac, mu)
++        && !(ue_fab_fp_k2ok && ue_fab_m() && ue_fab_fp_k2ok(current_frame, current_slot, k2))) {
++      static int n_short_k2 = 0;
++      if ((n_short_k2++ & 1023) == 0)
++        LOG_W(NR_MAC, "%d.%d grant with K2 %ld < DURATION_RX_TO_TX %ld skipped (%d so far)\n", current_frame, current_slot, k2,
++              GET_DURATION_RX_TO_TX(mac, mu), n_short_k2);
++      return -1;
++    }
+ 
+ 
+     if (k2 < 0) { // This can happen when a false DCI is received
+--- a/openair2/LAYER2/nr_pdcp/nr_pdcp_oai_api.c
++++ b/openair2/LAYER2/nr_pdcp/nr_pdcp_oai_api.c
+@@ -1,5 +1,6 @@
+ /*
+  * SPDX-License-Identifier: LicenseRef-CSSL-1.0
++ * Modified for RFSoC UE
+  */
+ 
+ #ifndef _GNU_SOURCE
+@@ -12,6 +13,9 @@
+ #include <pthread.h>
+ #include <stdint.h>
+ #include <stdlib.h>
++#include "ue_lock_pi.h"
++#include "ue_pdcp_guest.h"
++#include "common/config/config_userapi.h"
+ #include <string.h>
+ #include <unistd.h>
+ #include "NR_DRB-ToAddMod.h"
+@@ -153,7 +157,7 @@
+ {
+   pthread_t t;
+ 
+-  pthread_mutex_init(&q.m, NULL);
++  pthread_mutex_init(&q.m, UE_PI_ATTR(16));
+   pthread_cond_init(&q.c, NULL);
+ 
+   if (pthread_create(&t, NULL, rlc_data_req_thread, NULL) != 0) {
+@@ -260,17 +264,32 @@
+   nr_pdcp_manager_unlock(nr_pdcp_ue_manager);
+ }
+ 
++/* at a move (at most ~2 per UE_FAB_PDCP_GUEST's MS) one line per 10 s; the numbers are in STATS */
++static void pdcp_s9_moved(int len)
++{
++  static int64_t t_log;
++  const int64_t t = pdg_now();
++  if (t_log && t < t_log + 10000000)
++    return;
++  t_log = t;
++  LOG_I(PDCP, "[pdcpq] %s, %d packets wait (%u times so far, %u refused)\n", g_pdg.on ? "the PDCP thread is a guest on the ring's CPU" : "the PDCP thread is on its own CPUs", len, atomic_load(&g_pdg.n), atomic_load(&g_pdg.err));
++}
++static int pdcp_hi(void);
+ static void *pdcp_data_ind_thread(void *_)
+ {
+   int i;
+ 
+   pthread_setname_np(pthread_self(), "PDCP data ind");
++  pdg_thread_start();
+   while (1) {
+     if (pthread_mutex_lock(&pq.m) != 0) abort();
+     while (pq.length == 0)
+       if (pthread_cond_wait(&pq.c, &pq.m) != 0) abort();
+     i = pq.start;
++    const int s9_len = pq.length;
+     if (pthread_mutex_unlock(&pq.m) != 0) abort();
++    if (pdg_step(s9_len))
++      pdcp_s9_moved(s9_len);
+ 
+     do_pdcp_data_ind(&pq.q[i].ctxt_pP,
+                      pq.q[i].srb_flagP,
+@@ -293,7 +312,19 @@
+ {
+   pthread_t t;
+ 
+-  pthread_mutex_init(&pq.m, NULL);
++  if (getenv("UE_FAB_PDCP_GUEST")) {
++    const char *e;
++    int rc = -1;
++    paramdef_t p = {"rx_core", "", 0, .iptr = &rc, .defintval = -1, TYPE_INT, 0}; /* the plugin's own option, read as the plugin reads it */
++    config_get(config_get_if(), &p, 1, "rfsoc_ue");
++    if ((e = getenv("RFSOC_UE_RING_CORE")))
++      rc = atoi(e);
++    const char *m = pdg_init(getenv("UE_FAB_PDCP_GUEST"), rc, (e = getenv("RFSOC_UE_RING_ISOLATE")) ? atoi(e) : 0, PDCP_DATA_IND_QUEUE_SIZE);
++    if (m)
++      LOG_I(PDCP, "[pdcpq] %s\n", m);
++  }
++  (void)pdcp_hi();
++  pthread_mutex_init(&pq.m, UE_PI_ATTR(16));
+   pthread_cond_init(&pq.c, NULL);
+ 
+   if (pthread_create(&t, NULL, pdcp_data_ind_thread, NULL) != 0) {
+@@ -398,10 +429,50 @@
+ #include "common/utils/tuntap_if.h"
+ #include "openair2/SDAP/nr_sdap/nr_sdap.h"
+ 
++/* unset / 0 = off = the code of before. The thread "PDCP data ind" is an ordinary (not real-time) thread. When the
++ * downlink is faster than it can write to the TUN (the gNB empties its queue after a level drop), its queue of 10 000
++ * packets fills, and enqueue_pdcp_data_ind WAITS - while its caller, the fabric's completion thread, holds RLC's
++ * lock: no block is finished, the slot threads wait for the lock, PUCCHs are late, the cell is lost. With N set,
++ * downlink user packets found with more than N packets behind them are thrown away here, AFTER the PDCP (no gap in
++ * its numbers, so no reordering wait) and before the costly TUN write. */
++static _Atomic uint64_t g_hi_total;
++static int pdcp_hi(void)
++{
++  static int v = -1;
++  if (v < 0) {
++    const char *e = getenv("UE_FAB_PDCP_HI");
++    const int x = e ? atoi(e) : 0;
++    v = x >= 1000 && x <= PDCP_DATA_IND_QUEUE_SIZE - 100 ? x : 0;
++    if (e)
++      LOG_I(PDCP, "[drop] UE_FAB_PDCP_HI=%s: %s%d (of %d)\n", e, v ? "packets are thrown away before the TUN above " : "off, ", v, PDCP_DATA_IND_QUEUE_SIZE);
++  }
++  return v;
++}
++/* under the PDCP manager's lock (both callers of deliver_sdu hold it): the counters need no lock; pq.length is one int, a stale value is harmless */
++static bool pdcp_hi_drop(const nr_pdcp_entity_t *entity)
++{
++  static uint64_t t_log;
++  static unsigned int n;
++  const int hi = pdcp_hi();
++  if (!hi || entity->is_gnb)
++    return false;
++  const bool over = pq.length > hi;
++  if (over)
++    n++, atomic_fetch_add_explicit(&g_hi_total, 1, memory_order_relaxed);
++  const uint64_t now = nr_pdcp_current_time();
++  if (n && now >= t_log + 1280) { /* at most one line per 1.28 s; the rest of an episode is reported with the next packet after that time */
++    LOG_W(PDCP, "[drop] %u downlink packets thrown away before the TUN (queue above %d; %lu since the start)\n", n, hi, (unsigned long)atomic_load(&g_hi_total));
++    n = 0;
++    t_log = now;
++  }
++  return over;
++}
+ static void deliver_sdu_drb(void *_ue, nr_pdcp_entity_t *entity,
+                             char *buf, int size,
+                             const nr_pdcp_integrity_data_t *msg_integrity)
+ {
++  if (pdcp_hi_drop(entity))
++    return;
+   nr_pdcp_ue_t *ue = _ue;
+   int rb_id;
+   int i;
+@@ -1070,3 +1141,14 @@
+ 
+   nr_pdcp_manager_unlock(nr_pdcp_ue_manager);
+ }
++
++bool nr_pdcp_queue_locks_have_pi(void) { return UE_PI_HAS(&q.m) && UE_PI_HAS(&pq.m); }
++
++int nr_pdcp_s9_stats(char *b, int n);
++int nr_pdcp_s9_stats(char *b, int n)
++{
++  int k = pdg_stats(b, n);
++  if (pdcp_hi() && k < n)
++    k += snprintf(b + k, (size_t)(n - k), " pdcphi=%lu", (unsigned long)atomic_load(&g_hi_total));
++  return k;
++}
+--- a/openair2/LAYER2/nr_pdcp/nr_pdcp_ue_manager.c
++++ b/openair2/LAYER2/nr_pdcp/nr_pdcp_ue_manager.c
+@@ -1,10 +1,12 @@
+ /*
+  * SPDX-License-Identifier: LicenseRef-CSSL-1.0
++ * Modified for RFSoC UE
+  */
+ 
+ #include "nr_pdcp_ue_manager.h"
+ 
+ #include <pthread.h>
++#include "ue_lock_pi.h"
+ #include <stdlib.h>
+ #include <string.h>
+ #include <inttypes.h>
+@@ -32,7 +34,7 @@
+   pthread_mutexattr_init(&Attr);
+   // We need to be recursive because pdcp locks before forwarding, and calls in same thread,
+   // so, if same thread wants to send something back, and there is no itti intermediate thread, we deadlock on ourselves
+-  pthread_mutexattr_settype(&Attr, PTHREAD_MUTEX_RECURSIVE);
++  pthread_mutexattr_settype(&Attr, PTHREAD_MUTEX_RECURSIVE); UE_PI_SET(&Attr, 8);
+   if (pthread_mutex_init(&ret->lock, &Attr))
+     abort();
+   ret->enb_flag = enb_flag;
+--- a/openair2/LAYER2/nr_rlc/nr_rlc_oai_api.c
++++ b/openair2/LAYER2/nr_rlc/nr_rlc_oai_api.c
+@@ -1,5 +1,6 @@
+ /*
+  * SPDX-License-Identifier: LicenseRef-CSSL-1.0
++ * Modified for RFSoC UE
+  */
+ 
+ /* from openair */
+@@ -26,6 +27,7 @@
+ #include "openair2/F1AP/f1ap_ids.h"
+ #include "openair3/ocp-gtpu/gtp_itf.h"
+ #include <stdint.h>
++#include "ue_lock_pi.h"
+ 
+ #include <executables/softmodem-common.h>
+ 
+@@ -1090,3 +1092,13 @@
+ 
+   nr_rlc_manager_unlock(nr_rlc_ue_manager);
+ }
++
++/* the clock's lock has a static initializer: made again before main(), when nobody can hold it */
++__attribute__((constructor)) static void nr_rlc_clock_lock_pi(void)
++{
++  const pthread_mutexattr_t *a = UE_PI_ATTR(4);
++  if (a && pthread_mutex_init(&nr_rlc_current_time_mutex, a))
++    pthread_mutex_init(&nr_rlc_current_time_mutex, NULL);
++}
++bool nr_rlc_lock_has_pi(void) { bool nr_rlc_manager_lock_has_pi(nr_rlc_ue_manager_t *); return nr_rlc_manager_lock_has_pi(nr_rlc_ue_manager); }
++bool nr_rlc_clock_lock_has_pi(void) { return UE_PI_HAS(&nr_rlc_current_time_mutex); }
+--- a/openair2/LAYER2/nr_rlc/nr_rlc_ue_manager.c
++++ b/openair2/LAYER2/nr_rlc/nr_rlc_ue_manager.c
+@@ -1,10 +1,12 @@
+ /*
+  * SPDX-License-Identifier: LicenseRef-CSSL-1.0
++ * Modified for RFSoC UE
+  */
+ 
+ #include "nr_rlc_ue_manager.h"
+ 
+ #include <pthread.h>
++#include "ue_lock_pi.h"
+ #include <stdlib.h>
+ #include <string.h>
+ 
+@@ -27,7 +29,7 @@
+     exit(1);
+   }
+ 
+-  if (pthread_mutex_init(&ret->lock, NULL)) abort();
++  if (pthread_mutex_init(&ret->lock, UE_PI_ATTR(2))) abort();
+   ret->mode = mode;
+ 
+   return ret;
+@@ -193,3 +195,5 @@
+ 
+   ue->drb[drb_id] = entity;
+ }
++
++bool nr_rlc_manager_lock_has_pi(nr_rlc_ue_manager_t *m) { return UE_PI_HAS(&((nr_rlc_ue_manager_internal_t *)m)->lock); }
+--- a/openair2/NR_UE_PHY_INTERFACE/NR_IF_Module.c
++++ b/openair2/NR_UE_PHY_INTERFACE/NR_IF_Module.c
+@@ -1,5 +1,6 @@
+ /*
+  * SPDX-License-Identifier: LicenseRef-CSSL-1.0
++ * Modified for RFSoC UE
+  */
+ 
+ /*
+@@ -13,6 +14,9 @@
+ #include "SCHED_NR_UE/fapi_nr_ue_l1.h"
+ #include "bits.h"
+ #include "openair2/RRC/NR_UE/L2_interface_ue.h"
++#include "ue_if_trace.h" /* instrumentation */
++#include "executables/ue_fab_hooks.h"
++void ue_split_install(nr_ue_if_module_t *m) __attribute__((weak)); /* executables/ue_split.c (nr-uesoftmodem only) */
+ 
+ #define MAX_IF_MODULES 100
+ 
+@@ -221,13 +225,22 @@
+ void update_harq_status(NR_UE_MAC_INST_t *mac, uint8_t harq_pid, int cw_idx, uint8_t ack_nack)
+ {
+   NR_UE_DL_HARQ_STATUS_t *current_harq = &mac->dl_harq_info[harq_pid][cw_idx];
++  if (ue_fab_fack_dlv_ok && !ue_fab_fack_dlv_ok(current_harq->ul_frame, current_harq->ul_slot))
++    return;
+ 
+   if (current_harq->active) {
+     LOG_D(PHY,"Updating harq_status for harq_id %d, ack/nak %d\n", harq_pid, current_harq->ack);
+     // we can prepare feedback for MSG4 in advance
+-    if (mac->ra.ra_state == nrRA_WAIT_CONTENTION_RESOLUTION || mac->ra.ra_state == nrRA_WAIT_MSGB)
+-      prepare_msg4_msgb_feedback(mac, harq_pid, ack_nack);
+-    else {
++    if (mac->ra.ra_state == nrRA_WAIT_CONTENTION_RESOLUTION || mac->ra.ra_state == nrRA_WAIT_MSGB) {
++      if (current_harq->fb_done && ue_fab_fack_msg4_skip && ue_fab_fack_msg4_skip()) {
++        current_harq->active = false;
++        current_harq->ack_received = false;
++      } else if (ue_fab_b6d_msg4_late && ue_fab_b6d_msg4_late(current_harq->ul_frame, current_harq->ul_slot)) {
++        current_harq->active = false;
++        current_harq->ack_received = false;
++      } else
++        prepare_msg4_msgb_feedback(mac, harq_pid, ack_nack);
++    } else {
+       current_harq->ack = ack_nack;
+       current_harq->ack_received = true;
+     }
+@@ -359,8 +372,16 @@
+ {
+   uint32_t ret2 = 0;
+   NR_UE_MAC_INST_t *mac = get_mac_inst(dl_info->module_id);
++  struct timespec ifm_a, ifm_b;
++  const int ifm = ue_fab_ifm && ue_fab_m();
++  if (ifm)
++    clock_gettime(CLOCK_MONOTONIC, &ifm_a);
+   int ret = pthread_mutex_lock(&mac->if_mutex);
+   AssertFatal(!ret, "mutex failed %d\n", ret);
++  if (ifm) {
++    clock_gettime(CLOCK_MONOTONIC, &ifm_b);
++    ue_fab_ifm((int64_t)(ifm_b.tv_sec - ifm_a.tv_sec) * 1000000000 + (ifm_b.tv_nsec - ifm_a.tv_nsec));
++  }
+   if (!dl_info->dci_ind && !dl_info->rx_ind)
+     // DL indication to process DCI reception
+     nr_ue_dl_scheduler(mac, dl_info);
+@@ -405,6 +426,9 @@
+     nr_ue_if_module_inst[module_id]->ul_indication = nr_ue_ul_indication;
+     nr_ue_if_module_inst[module_id]->slot_indication = nr_ue_slot_indication;
+     nr_ue_if_module_inst[module_id]->meas_ind = nr_mac_rrc_meas_ind_ue;
++    if (ue_split_install)
++      ue_split_install(nr_ue_if_module_inst[module_id]); /* no-op unless UE_SPLIT is set */
++    ue_if_trace_install(nr_ue_if_module_inst[module_id]); /* no-op unless UE_IFTRACE is set */
+   }
+   return nr_ue_if_module_inst[module_id];
+ }
+--- a/openair2/RRC/NR_UE/rrc_UE.c
++++ b/openair2/RRC/NR_UE/rrc_UE.c
+@@ -1,5 +1,6 @@
+ /*
+  * SPDX-License-Identifier: LicenseRef-CSSL-1.0
++ * Modified for RFSoC UE
+  */
+ 
+ /*
+@@ -3344,7 +3345,13 @@
+   case NR_RRC_MAC_SYNC_IND: {
+     nr_sync_msg_t sync_msg = NR_RRC_MAC_SYNC_IND(msg_p).in_sync ? IN_SYNC : OUT_OF_SYNC;
+     NR_UE_Timers_Constants_t *tac = &rrc->timers_and_constants;
+-    handle_rlf_sync(tac, sync_msg);
++    if (rrc->nrRrcState == RRC_STATE_CONNECTED_NR) {
++      handle_rlf_sync(tac, sync_msg);
++    } else {
++      // no stale count is carried into the next connection
++      tac->N310_cnt = 0;
++      tac->N311_cnt = 0;
++    }
+   } break;
+ 
+   case NRRRC_FRAME_PROCESS:
+--- a/radio/COMMON/common_lib.c
++++ b/radio/COMMON/common_lib.c
+@@ -1,5 +1,6 @@
+ /*
+  * SPDX-License-Identifier: LicenseRef-CSSL-1.0
++ * Modified for RFSoC UE
+  */
+ 
+ /*!
+@@ -143,6 +144,62 @@
+   return rc;
+ }
+ 
++/* unset / 0 = off = the code of before: N more places behind the 20 of this queue. The slots must be written in
++ * order. If one slot's thread is held up (in an overload it waits for RLC's lock), the later slots wait here; OAI
++ * ends the program at the 21st. With N places they wait until the missing slot comes, then go out in order as always
++ * (the radio's side throws away what is too late). More than 20 + N = a thread that does not come back: the program
++ * ends as before. For one radio (the UE's); guarded by the same lock as the queue itself. */
++typedef __typeof__(((re_order_t *)0)->queue[0]) txq_e_t;
++static struct {
++  int n, top, waits, deepest;   /* places; highest used + 1; times the 20 were full; most entries at once */
++  re_order_t *ctx;
++  txq_e_t *q;
++} g_txq;
++#define TXQ_N(ctx) (WRITE_QUEUE_SZ + (g_txq.ctx == (ctx) ? g_txq.top : 0))
++#define TXQ(ctx, i) (*((i) < WRITE_QUEUE_SZ ? &(ctx)->queue[i] : &g_txq.q[(i) - WRITE_QUEUE_SZ]))
++static void txq_init(re_order_t *ctx) /* under mutex_store */
++{
++  const char *e = getenv("UE_FAB_TXQ_EXT");
++  const int n = e ? atoi(e) : 0;
++  if (g_txq.ctx == ctx && g_txq.q) { /* after a resync: empty again */
++    for (int i = 0; i < g_txq.n; i++)
++      g_txq.q[i].active = false;
++    g_txq.top = 0;
++  }
++  if (g_txq.ctx || !e)
++    return;
++  if (n < 20 || n > 4000) {
++    LOG_I(HW, "[txq] UE_FAB_TXQ_EXT=%s: off (20..4000)\n", e);
++    return;
++  }
++  txq_e_t *q = calloc(n, sizeof *q);
++  void **p = calloc((size_t)n * NB_ANTENNAS_TX, sizeof *p);
++  AssertFatal(q && p, "[txq] no memory\n");
++  for (int i = 0; i < n; i++)
++    q[i].txp = p + i * NB_ANTENNAS_TX;
++  g_txq.q = q, g_txq.n = n, g_txq.ctx = ctx;
++  LOG_I(HW, "[txq] UE_FAB_TXQ_EXT=%d: %d slots may wait for a late one (OAI: %d)\n", n, WRITE_QUEUE_SZ + n, WRITE_QUEUE_SZ);
++}
++/* the 20 are taken: the first free place of the extension, or -1. Under mutex_store */
++static int txq_more(re_order_t *ctx)
++{
++  if (g_txq.ctx != ctx)
++    return -1;
++  int i = 0;
++  while (i < g_txq.n && g_txq.q[i].active)
++    i++;
++  if (i == g_txq.n)
++    return -1;
++  if (!g_txq.top)
++    g_txq.waits++;
++  if (i >= g_txq.top)
++    g_txq.top = i + 1;
++  if (WRITE_QUEUE_SZ + g_txq.top > g_txq.deepest)
++    g_txq.deepest = WRITE_QUEUE_SZ + g_txq.top;
++  return WRITE_QUEUE_SZ + i;
++}
++int openair0_txq_stats(char *b, int n);
++int openair0_txq_stats(char *b, int n) { return g_txq.n ? snprintf(b, (size_t)n, " txq=%d/%d", g_txq.waits, g_txq.deepest) : 0; }
+ static void writerEnqueue(re_order_t *ctx, openair0_timestamp_t timestamp, void **txp, int nsamps, int nbAnt, int flags)
+ {
+   pthread_mutex_lock(&ctx->mutex_store);
+@@ -160,7 +217,15 @@
+         ctx->queue[i].txp[j] = txp[j];
+       break;
+     }
+-  AssertFatal(i < WRITE_QUEUE_SZ, "Write queue full\n");
++  if (i == WRITE_QUEUE_SZ) {
++    i = txq_more(ctx);
++    AssertFatal(i >= 0, "Write queue full\n");
++    txq_e_t *x = &TXQ(ctx, i);
++    AssertFatal(nbAnt <= NB_ANTENNAS_TX, "");
++    x->timestamp = timestamp, x->nsamps = nsamps, x->nbAnt = nbAnt, x->flags = flags, x->active = true;
++    for (int j = 0; j < nbAnt; j++)
++      x->txp[j] = txp[j];
++  }
+   pthread_mutex_unlock(&ctx->mutex_store);
+ }
+ 
+@@ -171,18 +236,18 @@
+   do {
+     found = false;
+     pthread_mutex_lock(&ctx->mutex_store);
+-    for (int i = 0; i < WRITE_QUEUE_SZ; i++) {
+-      if (ctx->queue[i].active && llabs(ctx->queue[i].timestamp - ctx->nextTS) < MAX_GAP) {
+-        openair0_timestamp_t timestamp = ctx->queue[i].timestamp;
++    for (int i = 0; i < TXQ_N(ctx); i++) {
++      if (TXQ(ctx, i).active && llabs(TXQ(ctx, i).timestamp - ctx->nextTS) < MAX_GAP) {
++        openair0_timestamp_t timestamp = TXQ(ctx, i).timestamp;
+         LOG_D(HW, "Dequeue write for TS: %lu\n", timestamp);
+-        int nsamps = ctx->queue[i].nsamps;
+-        int nbAnt = ctx->queue[i].nbAnt;
+-        int flags = ctx->queue[i].flags;
++        int nsamps = TXQ(ctx, i).nsamps;
++        int nbAnt = TXQ(ctx, i).nbAnt;
++        int flags = TXQ(ctx, i).flags;
+         void *txp[NB_ANTENNAS_TX];
+         AssertFatal(nbAnt <= NB_ANTENNAS_TX, "");
+         for (int j = 0; j < nbAnt; j++)
+-          txp[j] = ctx->queue[i].txp[j];
+-        ctx->queue[i].active = false;
++          txp[j] = TXQ(ctx, i).txp[j];
++        TXQ(ctx, i).active = false;
+         pthread_mutex_unlock(&ctx->mutex_store);
+         found = true;
+         if (flags || IS_SOFTMODEM_RFSIM) {
+@@ -198,6 +263,8 @@
+         pthread_mutex_lock(&ctx->mutex_store);
+       }
+     }
++    while (g_txq.ctx == ctx && g_txq.top && !g_txq.q[g_txq.top - 1].active)
++      g_txq.top--;
+     pthread_mutex_unlock(&ctx->mutex_store);
+   } while (found);
+ }
+@@ -225,6 +292,7 @@
+     for (int i = 0; i < WRITE_QUEUE_SZ; i++) {
+       ctx->queue[i].txp = malloc(sizeof(void *) * NB_ANTENNAS_TX);
+     }
++    txq_init(ctx);
+     ctx->initDone = true;
+   }
+   pthread_mutex_unlock(&ctx->mutex_store);

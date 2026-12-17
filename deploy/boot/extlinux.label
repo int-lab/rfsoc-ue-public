@@ -1,0 +1,4 @@
+label r5f
+    menu label PYNQ RFSoC4x2 + reserved memory for the R5
+    kernel /Image
+    fdt /system-r5f.dtb

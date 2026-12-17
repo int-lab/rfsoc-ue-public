@@ -1,0 +1,152 @@
+--- a/openair2/GNB_APP/gnb_config.c
++++ b/openair2/GNB_APP/gnb_config.c
+@@ -25,6 +25,7 @@
+ #include "asn_internal.h"
+ #include "NR_MAC_gNB/nr_mac_gNB.h"
+ #include "NR_MAC_gNB/mac_proto.h"
++#include "NR_MAC_gNB/nr_dl_blank_sec.h"
+ #include "NR_MAC_gNB/nr_min_k1.h"
+ #include "common/5g_platform_types.h"
+ #include "common/config/config_paramdesc.h"
+@@ -1775,6 +1776,9 @@
+        cell->min_grant_prb = new_min;
+       }
+       cell->identity_pm = *gpd(params, np, MACRLC_IDENTITY_PM)->u8ptr;
++      nr_mac_dl_blank_sec_slots = *gpd(params, np, MACRLC_DL_BLANK_SEC_SLOTS)->iptr;
++      if (nr_mac_dl_blank_sec_slots > 0)
++        LOG_I(NR_MAC, "dl_blank_sec_slots %d: no UE PDSCH in slots 0-%d of the frame at each whole second\n", nr_mac_dl_blank_sec_slots, nr_mac_dl_blank_sec_slots - 1);
+       nr_mac_min_k1 = *gpd(params, np, MACRLC_MIN_K1)->iptr;
+       if (nr_mac_min_k1 > 0)
+         LOG_I(NR_MAC, "min_k1 %d: K1 floor (K1 list and ACK/NACK scheduling from %d slots, below or above min_rxtxtime; K2 floor unchanged)\n", nr_mac_min_k1, nr_mac_min_k1);
+--- a/openair2/GNB_APP/MACRLC_nr_paramdef.h
++++ b/openair2/GNB_APP/MACRLC_nr_paramdef.h
+@@ -55,6 +55,7 @@
+ #define MACRLC_PUCCH_RSSI_THRESHOLD          "pucch_RSSI_Threshold"
+ #define MACRLC_STATS_MAX_UE                  "stats_max_ue"
+ #define MACRLC_SPATIAL_STREAM_IDX            "spatial_stream_index"
++#define MACRLC_DL_BLANK_SEC_SLOTS            "dl_blank_sec_slots"
+ #define MACRLC_MIN_K1                        "min_k1"
+ 
+ #define HLP_MACRLC_UL_PRBBLACK "SNR threshold to decide whether a PRB will be blacklisted or not"
+@@ -78,6 +79,7 @@
+ #define HLP_MACRLC_PUCCH_RSSI_THRESHOLD "Limits PUCCH TPC commands based on RSSI to prevent ADC railing. Value range [-1280, 0], unit 0.1 dBm/dBFS"
+ #define HLP_MACRLC_STATS_MAX_UE "Maximum number of UEs before disabling periodical output (0 to disable)"
+ #define HLP_MACRLC_SPATIAL_STREAM_INDEX "Array of RU antenna ports / eAxCIDs to be used by L1. This may only be applicable for MU-MIMO. Value range [0, 15]"
++#define HLP_MACRLC_DL_BLANK_SEC_SLOTS "No UE PDSCH in slots 0..N-1 of the radio frame at each whole second (O-RU blanking after its 1PPS); 0 = off"
+ #define HLP_MACRLC_MIN_K1 "Smallest K1 (PDSCH to HARQ-ACK, slots), below or above gNBs.min_rxtxtime, which stays the K2 floor; 0 = min_rxtxtime"
+ 
+ /*-------------------------------------------------------------------------------------------------------------------------------------------------------*/
+@@ -129,6 +131,8 @@
+   {MACRLC_STATS_MAX_UE,                HLP_MACRLC_STATS_MAX_UE,  0, .iptr=NULL,   .defintval=8,               TYPE_INT,     0}, \
+   {MACRLC_SPATIAL_STREAM_IDX,          HLP_MACRLC_SPATIAL_STREAM_INDEX, \
+                                                                                0, .uptr=NULL,   .defintarrayval=0,          TYPE_INTARRAY,0}, \
++  {MACRLC_DL_BLANK_SEC_SLOTS,          HLP_MACRLC_DL_BLANK_SEC_SLOTS, \
++                                                                               0, .iptr=NULL,   .defintval=0,               TYPE_INT,     0}, \
+   {MACRLC_MIN_K1,                      HLP_MACRLC_MIN_K1, \
+                                                                                0, .iptr=NULL,   .defintval=0,               TYPE_INT,     0}, \
+ }
+@@ -178,6 +182,7 @@
+   { .s2 =  { config_check_intrange, {-1280, 0}} }, /* PUCCH RSSI threshold range */ \
+   { .s5 = { NULL } }, \
+   { .s2 = { NULL } }, /* Spatial stream index */ \
++  { .s2 = { config_check_intrange, {0, 20} } }, /* DL blank slots at the second */ \
+   { .s2 = { config_check_intrange, {0, 15} } }, /* min K1 */ \
+ }
+ 
+--- a/openair2/LAYER2/NR_MAC_gNB/gNB_scheduler_dlsch.c
++++ b/openair2/LAYER2/NR_MAC_gNB/gNB_scheduler_dlsch.c
+@@ -11,6 +11,7 @@
+ #include "NR_MAC_COMMON/nr_mac.h"
+ #include "NR_MAC_gNB/nr_mac_gNB.h"
+ #include "LAYER2/NR_MAC_gNB/mac_proto.h"
++#include "LAYER2/NR_MAC_gNB/nr_dl_blank_sec.h"
+ #include "openair2/LAYER2/nr_rlc/nr_rlc_oai_api.h"
+ 
+ /*TAG*/
+@@ -1387,6 +1388,37 @@
+   fill_dl_tx_request(pdsch, harq->transportBlock.buf, pduindex, TBS, frame, slot);
+ }
+ 
++int nr_mac_dl_blank_sec_slots = 0;
++
++/* MACRLCs.dl_blank_sec_slots: no UE PDSCH in the first slots of the frame at each whole second (nr_dl_blank_sec.h) */
++static bool dl_blank_sec(frame_t frame, slot_t slot)
++{
++  struct timespec now;
++  clock_gettime(CLOCK_REALTIME, &now);
++  if (!nr_dl_blank_sec_slot(nr_mac_dl_blank_sec_slots, frame, slot, &now))
++    return false;
++  static int last_frame = -1;
++  static uint32_t n_frames = 0;
++  if (frame != last_frame) {
++    last_frame = frame;
++    n_frames++;
++    if (n_frames <= 3 || n_frames % 600 == 0) {
++      const time_t sec = now.tv_sec + (now.tv_nsec >= 500000000L); // the whole second this frame starts at
++      LOG_I(NR_MAC,
++            "%4d.%2d dl_blank_sec_slots %d: no PDSCH in slots 0-%d of this frame (#%u; DU clock %ld.%09ld; xran SFN at that second %ld)\n",
++            frame,
++            slot,
++            nr_mac_dl_blank_sec_slots,
++            nr_mac_dl_blank_sec_slots - 1,
++            n_frames,
++            (long)now.tv_sec,
++            now.tv_nsec,
++            (long)((100 * ((int64_t)sec - 315964782) % 1024 + 1024) % 1024));
++    }
++  }
++  return true;
++}
++
+ void nr_schedule_ue_spec(gNB_MAC_INST *gNB_mac,
+                          nr_cell_sched_t *cell,
+                          frame_t frame,
+@@ -1401,6 +1433,9 @@
+   if (!is_dl_slot(slot, &cell->frame_structure))
+     return;
+ 
++  if (nr_mac_dl_blank_sec_slots > 0 && dl_blank_sec(frame, slot))
++    return;
++
+   NR_ServingCellConfigCommon_t *scc = cell->common_channels.ServingCellConfigCommon;
+   int bw = scc->downlinkConfigCommon->frequencyInfoDL->scs_SpecificCarrierList.list.array[0]->carrierBandwidth;
+   gNB_mac->mac_stats.dl.total_prb_aggregate += bw;
+--- a/openair2/LAYER2/NR_MAC_gNB/nr_dl_blank_sec.h
++++ b/openair2/LAYER2/NR_MAC_gNB/nr_dl_blank_sec.h
+@@ -0,0 +1,36 @@
++/*
++ * SPDX-License-Identifier: LicenseRef-CSSL-1.0
++ * Added to OpenAirInterface v3.0.0 by the RFSoC UE project.
++ *
++ * DL blanking at the GPS second (MACRLCs.dl_blank_sec_slots): a workaround for an O-RU that does not radiate
++ * the first slots after its 1PPS. With dl_blank_sec_slots = N > 0 the DU's MAC schedules no UE PDSCH (new
++ * transmissions and retransmissions alike) in slots 0 .. N-1 of the radio frame that starts at each whole second;
++ * retransmissions due there wait for the next DL slot. N = 0 (the default) changes nothing.
++ *
++ * Which frame: with the O-RAN 7.2 front-haul (xran) the frame grid is anchored to the DU's CLOCK_REALTIME
++ * (xran_timer.c: at every new second the symbol counters restart; xran_updateSfnSecStart(): the frame at second
++ * t has SFN = 100 * GPS(t) mod 1024), so a frame starts at every whole second and its SFN is a multiple of 4
++ * (gcd(100, 1024) = 4); the other multiple-of-4 frames start 40 ms or more away from it. The MAC prepares slot s
++ * of frame F a few slots before its air time (sl_ahead), so "F % 4 == 0 and the DU clock is within 20 ms of a whole
++ * second" identifies the frame of the second without needing the clock's absolute offset (UTC vs GPS, GM offset).
++ */
++#ifndef NR_DL_BLANK_SEC_H
++#define NR_DL_BLANK_SEC_H
++
++#include <stdbool.h>
++#include <time.h>
++
++/// MACRLCs.dl_blank_sec_slots (0 = off), set by the config reader
++extern int nr_mac_dl_blank_sec_slots;
++
++#define NR_DL_BLANK_SEC_WINDOW_NS 20000000L
++
++/// true if slot `slot` of frame `frame`, prepared at DU time `now`, must carry no UE PDSCH
++static inline bool nr_dl_blank_sec_slot(int n_blank, int frame, int slot, const struct timespec *now)
++{
++  if (n_blank <= 0 || slot >= n_blank || (frame & 3) != 0)
++    return false;
++  return now->tv_nsec < NR_DL_BLANK_SEC_WINDOW_NS || now->tv_nsec >= 1000000000L - NR_DL_BLANK_SEC_WINDOW_NS;
++}
++
++#endif

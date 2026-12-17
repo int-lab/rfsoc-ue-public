@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Qiang Liu
+// r5fss_lockstep_ocm.dtso: Device-tree overlay: the R5 pair in lockstep with its TCM, the on-chip memory window
+//   and the shared memory.
+/dts-v1/;
+/plugin/;
+
+/ {
+	fragment@0 {
+		target-path = "/";
+		__overlay__ {
+			r5_ocm: r5-ocm@fffc0000 {
+				reg = <0x0 0xfffc0000 0x0 0x20000>;	/* 128 KiB; never 0xfffe0000+ (ATF 0xfffea000-0xffffffff) */
+			};
+			remoteproc@ffe00000 {
+				compatible = "xlnx,zynqmp-r5fss";
+				xlnx,cluster-mode = <1>;
+				xlnx,tcm-mode = <1>;
+				#address-cells = <2>;
+				#size-cells = <2>;
+				ranges = <0x0 0x0     0x0 0xffe00000 0x0 0x10000>,
+					 <0x0 0x20000 0x0 0xffe20000 0x0 0x10000>,
+					 <0x0 0x10000 0x0 0xffe10000 0x0 0x10000>,
+					 <0x0 0x30000 0x0 0xffe30000 0x0 0x10000>;
+
+				r5f@0 {
+					compatible = "xlnx,zynqmp-r5f";
+					reg = <0x0 0x0     0x0 0x10000>,
+					      <0x0 0x20000 0x0 0x10000>,
+					      <0x0 0x10000 0x0 0x10000>,
+					      <0x0 0x30000 0x0 0x10000>;
+					reg-names = "atcm0", "btcm0", "atcm1", "btcm1";
+					power-domains = <&zynqmp_firmware 7>,
+							<&zynqmp_firmware 15>,
+							<&zynqmp_firmware 16>,
+							<&zynqmp_firmware 17>,
+							<&zynqmp_firmware 18>;
+					sram = <&r5_ocm>;
+				};
+			};
+		};
+	};
+};

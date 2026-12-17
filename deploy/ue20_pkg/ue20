@@ -1,0 +1,408 @@
+#!/bin/bash
+# ue20 - the stand-alone 5G UE on the RFSoC 4x2, run ON THE BOARD as root.
+# One command does everything; no PC is needed while it runs.
+#   ue20 start [--wait S] [--dry] [--take-over]   connect. Waits S seconds for "ready" (default 240; 0 = do not wait); --dry: read-only checks + the plan
+#   ue20 stop                                     disconnect and take everything down (R5, radio daemon, CPU isolation, files)
+#   ue20 airplane on|off   (= disconnect|connect) like a phone's switch; the choice survives a reboot
+#   ue20 status [--brief]                         what runs, IP address, bandwidth, fabric armed, uptime (read-only)
+#   ue20 config check|show|edit|set NAME [VALUE]  the settings file /etc/ue20/ue20.conf (KEY and OPC are asked for, never on the command line)
+#   ue20 config set CPE on|off                    the board's network port as a home router: a device plugged in gets an address and the internet through the UE (see ue20.conf)
+#   ue20 boot on|off                              connect by itself after power-on (systemd unit ue20.service; off unless you turn it on)
+#   ue20 poweroff                                 leave the network, take everything down, shut Linux down. Then use the power switch. Better than just cutting the
+#                                                 power: the network forgets the UE at once, and the SD card is not caught in the middle of a write by Linux itself.
+#   ue20 install | uninstall                      from the copied package directory: /opt/ue20, /usr/local/bin/ue20, the unit (disabled)
+# Exit codes: 0 ready / done, 1 wrong use or settings, 3 another ue20 command runs, 4 refused (nothing changed), 5 failed (taken down again),
+#   9 suspected hang (nothing more is written: diagnose, then power cycle), 10 running but not ready yet, 11 off, 12 stopped by an error (see status).
+# Words: "daemon" = ue_radiod.py (loads the bitstream, clocks, converters); "R5" = the small real-time processor that sends the downlink jobs;
+# "agent" = its helper process on the A53; "keeper" = this script's own background loop (attach steps, watcher, log size).
+# Everything that runs is copied to tmpfs (/dev/shm) first: during a session nothing is written to the SD card (a blocked write
+# would stall the radio daemon), except one 3-byte file when the cell's bandwidth is a new one. Logs: /dev/shm/ue20/log, /dev/shm/ue20/last (previous session).
+# UE20_ROOT (only for tests on a PC) is put in front of every path.
+set -u
+T=${UE20_ROOT:-}; SELF=$(readlink -f "$0"); P=$(dirname "$SELF")
+OPT=$T/opt/ue20; ETC=$T/etc/ue20; CF=$ETC/ue20.conf; AIR=$ETC/airplane
+SHM=$T/dev/shm; S=$SHM/ue20; V=$SHM/v10; RD=$S/r5; U20=$T/home/xilinx/ue_20a; FT=$T/home/xilinx/ue_fptab; DLOG=$SHM/ue_20a_logs
+FLAG=$SHM/ue_ring_r5.json; UNIT=$T/etc/systemd/system/ue20.service; SYS=$T/sys; L=$V/run/ue.log
+FROZEN_J=9f3b8e0b7a2a066b9add665e7d598041; FROZEN_M=79a4d042e662c2f3eb21c31004bc5d22
+umask 077
+now() { cut -d. -f1 "$T/proc/uptime"; }                       # the board's clock may jump after power-on: every wait counts uptime
+log() { local l; l="$(date -u +%T) ue20: $*"; echo "$l"; [ -d "$S" ] && echo "$l" >> "$S/log"; return 0; }
+die() { local rc=$1; shift; log "$*"; exit "$rc"; }
+m5() { [ -f "$1" ] && md5sum < "$1" | cut -c1-32; }
+st() { printf '%s\n' "$*" > "$S/state.new" && mv "$S/state.new" "$S/state"; log "STATE $*"; }   # WORD text (the display reads it too)
+state() { cat "$S/state" 2>/dev/null || echo OFF; }
+pids() {   # NAME -> the pids whose program (or whose script, for bash / python) has this file name; only below UE20_ROOT
+  ps -eo pid=,args= | awk -v n="$1" -v t="$T" '{for (i = 2; i <= 4; i++) {m = split($i, a, "/"); if (a[m] == n && (t == "" || index($i, t) == 1)) {print $1; next}}}'; }
+alive() { [ -n "${1:-}" ] && kill -0 "$1" 2>/dev/null && ! /usr/bin/grep -q '^State:.Z' "/proc/$1/status" 2>/dev/null; }
+busy_only() { ! printf '%s\n' "$1" | tr ';' '\n' | /usr/bin/grep -qvE '^ *(H5 \(staging \+ driver\) mean|[0-9]+ of [0-9]+ H5 passes of this window|OAI missed [0-9]+ TX deadlines|the slot thread uses )'; }   # all reasons are only load (c1_stats.win_bad h5, tail, txdl, cpu); a wrong TB, two senders, lost grants, late jobs are NOT
+fld() { local v=${2#* $1=}; [ "$v" != "$2" ] && echo "${v%%[!0-9/]*}"; }   # $1 a counter's name, $2 the STATS line
+hour() { awk -v t="$(now)" -v m="$(cat "$S/t_man" 2>/dev/null || echo 0)" '$1 > t - 3600 && $1 >= m' "$S/$1" 2>/dev/null | wc -l; }   # entries of the last hour, not older than the last start by hand
+lagmax() { tail -c 600000 "$L" | /usr/bin/grep -a 'STATS RINGLAG' | tail -$(((${tl:-0} + 9) / 10 + 2)) | sed -nE 's/.* rec_lag_us=[^ ]*wmax ([0-9]+)\).*/\1/p' | sort -n | tail -1; }   # the longest delay (us) of the UE's receive thread in the 10-s windows since the last look (tl seconds ago; under load the looks come late)
+lists_late() { local a b m; read -r a _ b _ <<< "$1"; m=$(fld dci_missing "$2"); [ "${m:-9}" -le 3 ] && [[ "$a$b" =~ ^[0-9]+$ ]] && [ $((a * 100)) -le "$b" ]; }   # DCI lists that came late at OAI, none missing, at most 1 %: the A53's load, the fabric sends the grants' data in time
+lock_idle() { [[ "$1" =~ backlog\ ([0-9]+)\ -\>\ ([0-9]+)\ B ]] && [ "${BASH_REMATCH[1]}" -lt 200 ] && [ "${BASH_REMATCH[2]}" -lt 200 ]; }   # 'the uplink is locked up' with 3 bytes waiting = a download alone, hardly anything to send; a real one has at least one whole packet stuck that fits no TB
+minor() {   # $1 all reasons of a look, $2 the STATS line. 0 = every one is load, or a single event with a known harmless cause: the A53 stalled for 1-2 ms, OAI did not get the DCI list of that slot
+  # the fabric did and sent the grant's data (nohook); if the gNB asks for that data again, OAI takes it for new (cons_harq). More than there were lists
+  # missing, or more than 3 in an hour = a real fault. the A53 was > 2 ms behind, then the UE judges the fabric's report and OAI's grant of ONE slot
+  # before they met: one 'nohook' AND one 'unseen'. Only with both, and with the delay shown
+  local l n m h k; n=$(fld fp_nohook "$2"); k=$(fld c1_nh "$2"); m=${k:+${k%%/*}}; m=${m:-$(fld dci_missing "$2")}; m=$((${m:-0} + lp)); h=$(fld fp_cons "$2" | cut -d/ -f3)
+  while IFS= read -r l; do case "$l" in
+    *[!\ ]*) busy_only "$l" && continue; case "${l# }" in nohook\ *|cons_harq\ *) ;; *"DCI slots late / missing"*) lists_late "$l" "$2" && continue; return 1 ;; *"the uplink is locked up"*) lock_idle "$l" && continue; return 1 ;; *) return 1 ;; esac
+      [ "${n:-0}" -gt 0 ] && [ "$n" -le "${m:-0}" ] && [ "${h:-9}" -le "$n" ] && [ "$(hour odd)" -le 3 ] && [ "$(hour latepair)" -le 20 ] || return 1 ;; esac; done <<< "$(printf '%s\n' "$1" | tr ';' '\n')"; }
+ip4() { ip -4 -o addr show "$1" 2>/dev/null | awk '{split($4, a, "/"); r = / dynamic/ ? 2 : a[1] == "192.168.2.99" ? 0 : 1; if (b == "" || r > q) {b = a[1]; q = r}} END {if (b != "") print b}'; }   # PYNQ gives every board the fixed 192.168.2.99 too: the one from the network comes first
+keepfile() { sync "$2" && mv "$2" "$1" && sync -f "$(dirname "$1")"; }   # power may go at any moment: the new file is complete on the card before it gets its name
+
+# ------------------------------------------------------------------------------------------------------------------ settings
+KEYS="IMSI MNC_DIGITS KEY OPC DNN SST SD PDU_TYPE BANDWIDTH_MHZ BAND FREQ_MHZ K2 START_AT_BOOT SEARCH_MAX_MIN RECONNECT AIRPLANE_FAST WATCH OLED LOG_LEVEL DIAG CPE CPE_NET CPE_DNS CPE_DEVICES"
+IMSI= MNC_DIGITS=2 KEY= OPC= DNN= SST=1 SD= PDU_TYPE=IPv4 BANDWIDTH_MHZ=auto BAND=78 FREQ_MHZ=auto K2=2 START_AT_BOOT=no SEARCH_MAX_MIN=0 RECONNECT=yes AIRPLANE_FAST=no
+WATCH=stop OLED=yes LOG_LEVEL=info DIAG=no CPE=off CPE_NET=192.168.50.1/24 CPE_DNS=8.8.8.8,1.1.1.1 CPE_DEVICES=1
+prof() { awk -F'|' -v n="$1" -v c="$2" '!/^#/ && $1 == n {print $c}' "$P/run/profiles"; }      # run/profiles: name|carrier Hz|PRBs|--ssb|auto yes/no|board json|note
+cfg_read() { # the file is read as NAME=value text, never executed
+  local l k v n=0 seen=" "; CE=""
+  [ -f "$CF" ] || { CE="  there is no settings file $CF yet: ue20 config edit"$'\n'; return 1; }
+  while IFS= read -r l || [ -n "$l" ]; do n=$((n + 1)); l=${l%$'\r'}; l=${l%%#*}; l="${l#"${l%%[![:space:]]*}"}"; l="${l%"${l##*[![:space:]]}"}"; [ -n "$l" ] || continue
+    case "$l" in *=*) ;; *) CE+="  line $n: not of the form NAME=value"$'\n'; continue ;; esac
+    k=${l%%=*}; v=${l#*=}; k="${k%"${k##*[![:space:]]}"}"; v="${v#"${v%%[![:space:]]*}"}"; case "$v" in \"*\") v=${v#\"}; v=${v%\"} ;; esac
+    case " $KEYS " in *" $k "*) ;; *) CE+="  line $n: unknown setting '$(printf %s "$k" | tr -cd 'A-Za-z0-9_' | cut -c1-24)'"$'\n'; continue ;; esac
+    case "$seen" in *" $k "*) CE+="  line $n: $k is there twice"$'\n'; continue ;; esac
+    seen+="$k "; printf -v "$k" %s "$v"; done < "$CF"
+  [ -z "$CE" ]; }
+need() { [[ "$2" =~ ^($3)$ ]] || CE+="  $1: $4"$'\n'; }
+hex32() { local x=$2; need "$1" "$x" '[0-9A-Fa-f]{32}' "32 hexadecimal digits$3 (this one has ${#x} characters$([[ "$x" =~ [^0-9A-Fa-f] ]] && echo ', some of them not hexadecimal'))"
+  [[ "$x" =~ ^0{32}$ ]] && CE+="  $1: still the example's zeros"$'\n'; return 0; }
+cfg_check() { # -> CE = all complaints (never the value of KEY / OPC)
+  cfg_read || [ -f "$CF" ] || return 1
+  local p k c; p=$(stat -c '%a %U' "$CF"); [ "$p" = "600 root" ] || { [ -n "$T" ] && [ "${p% *}" = 600 ]; } || CE+="  the file is '$p' but holds the SIM's secret key: chown root:root $CF; chmod 600 $CF"$'\n'
+  need IMSI "$IMSI" '[0-9]{14,15}' "14 or 15 digits (this one has ${#IMSI} characters)"
+  need MNC_DIGITS "$MNC_DIGITS" '[23]' "2 or 3 (digits of the network code inside the IMSI)"
+  hex32 KEY "$KEY" ""; hex32 OPC "$OPC" ", the OPc and not the OP"
+  need DNN "$DNN" '[A-Za-z0-9.-]{1,100}' "the data network name (APN): 1 to 100 letters, digits, '.' and '-'"
+  if [[ "$SST" =~ ^[0-9]{1,3}$ ]] && [ "$((10#$SST))" -le 255 ]; then SST=$((10#$SST)); else CE+="  SST: a number from 0 to 255 (slice type, normally 1)"$'\n'; fi
+  need SD "$SD" '([0-9A-Fa-f]{6})?' "empty, or 6 hexadecimal digits (slice differentiator)"
+  need PDU_TYPE "$PDU_TYPE" 'IPv4|IPv4v6' "IPv4 or IPv4v6"
+  if [ "$BANDWIDTH_MHZ" = auto ]; then c=auto; else c=$(prof "$BANDWIDTH_MHZ" 2); [ -n "$c" ] && c=$(awk -v f="$c" 'BEGIN {printf "%.2f", f / 1e6}') || CE+="  BANDWIDTH_MHZ: auto, or one of: $(awk -F'|' '!/^#/ {printf "%s ", $1}' "$P/run/profiles")"$'\n'; fi
+  [ "$BAND" = 78 ] || CE+="  BAND: only 78 (fixed in this version)"$'\n'
+  [ -z "$c" ] || [ "$FREQ_MHZ" = auto ] || [ "$FREQ_MHZ" = "$c" ] || CE+="  FREQ_MHZ: auto$([ "$c" = auto ] || echo " or $c") with BANDWIDTH_MHZ=$BANDWIDTH_MHZ (the carrier is fixed per bandwidth in this version: $(awk -F"|" '!/^#/ {printf "%s MHz wide = %.2f, ", $1, $2 / 1e6}' "$P/run/profiles")another one is another line in run/profiles)"$'\n'
+  [ "$K2" = "$(cat "$P/run/k2")" ] || CE+="  K2: this package is built for K2 = $(cat "$P/run/k2") only (the gNB's min_rxtxtime; another value needs another package)"$'\n'
+  [ "$LOG_LEVEL" = info ] || CE+="  LOG_LEVEL: only info (fixed: this script reads the UE's own messages to see 'attached' and 'armed')"$'\n'
+  need SEARCH_MAX_MIN "$SEARCH_MAX_MIN" '[0-9]{1,4}' "minutes to search for a cell, 0 = for ever"
+  for k in START_AT_BOOT RECONNECT AIRPLANE_FAST OLED DIAG; do need $k "${!k}" 'yes|no' "yes or no"; done; need WATCH "$WATCH" 'stop|log|off' "stop, log or off"
+  need CPE "$CPE" 'on|off' "on or off (on: the network port becomes a router when no other network is on the cable)"
+  if [ "$CPE" = on ]; then need CPE_DEVICES "$CPE_DEVICES" '[1-9]|[1-4][0-9]|50' "1 to 50 machines on the cable"; [ "$PDU_TYPE" = IPv4 ] || CE+="  CPE=on needs PDU_TYPE=IPv4 (the router's firewall is for IPv4 only)"$'\n'
+    c=$(python3 -IS "$P/tools/ue20_cpe.py" check "$CPE_NET" "$CPE_DNS" 2>&1) || CE+="$(printf '%s\n' "$c" | tail -4 | sed 's/^/  /')"$'\n'; fi
+  [ -z "$CE" ]; }
+cfg_bad() { echo "ue20: settings NOT OK ($CF)$1:"; printf '%s' "$CE"; }
+cfg_cmd() { local k v n=$CF.edit
+  case "${1:-}" in
+  check) cfg_check || { cfg_bad ""; return 1; }; echo "settings OK. A change takes effect at the next connect (ue20 airplane on, then off)."; boot_sync ;;
+  show) cfg_read; [ -f "$CF" ] || { printf '%s' "$CE"; return 1; }
+    for k in $KEYS; do v=${!k}; case $k in KEY|OPC) [ -n "$v" ] && v="******** (${#v} characters)" ;; esac; echo "$k=$v"; done
+    echo "# airplane mode: $(air_is). A change takes effect at the next connect."; [ -z "$CE" ] || { echo "problems:"; printf '%s' "$CE"; } ;;
+  edit) mkdir -p "$ETC"; if [ -f "$CF" ]; then cp "$CF" "$n"; else cp "$P/ue20.conf.example" "$n"; fi; chmod 600 "$n"; ${EDITOR:-nano} "$n"; cfg_take "$n" ;;
+  set) k=${2:-}; case " $KEYS " in *" $k "*) ;; *) echo "unknown setting '$k'; known: $KEYS"; return 1 ;; esac
+    [ -f "$CF" ] || { echo "no settings file yet: ue20 config edit"; return 1; }
+    case $k in KEY|OPC) [ $# -lt 3 ] || { echo "$k is a secret: not on the command line (others can see it there). Type: ue20 config set $k"; return 1; }
+      [ -t 0 ] && printf '%s (not shown): ' "$k" >&2; IFS= read -rs v; [ -t 0 ] && echo >&2 ;; *) v=${3-} ;; esac
+    case "$v" in *[$'\n\r"#\\']*) echo "$k: this character is not allowed"; return 1 ;; esac
+    K=$k N=$v awk 'BEGIN {k = ENVIRON["K"]; n = ENVIRON["N"]} {l = $0; sub(/^[ \t]*/, "", l); split(l, a, "="); sub(/[ \t]*$/, "", a[1])} a[1] == k && index(l, "=") {if (!d) print k "=" n; d = 1; next} {print} END {if (!d) print k "=" n}' "$CF" > "$n"; cfg_take "$n" ;;
+  *) echo "ue20 config check|show|edit|set NAME [VALUE]"; return 1 ;; esac; }
+cfg_take() { local real=$CF; CF=$1; chmod 600 "$1"; if cfg_check; then CF=$real; keepfile "$CF" "$1"; echo "saved. It takes effect at the next connect (ue20 airplane on, then off)."; boot_sync
+  else CF=$real; rm -f "$1"; echo "NOT saved, the old settings stay:"; printf '%s' "$CE"; return 1; fi; }
+uicc() {   # the settings -> OAI's SIM block (read by the UE program)
+  echo "uicc0 = {"; echo "imsi = \"$IMSI\";"; [ "$MNC_DIGITS" = 2 ] || echo "nmc_size = $MNC_DIGITS;"; echo "key = \"$KEY\";"; echo "opc = \"$OPC\";"
+  echo "pdu_sessions = ({ dnn = \"$DNN\"; nssai_sst = $SST;$([ -z "$SD" ] || echo " nssai_sd = 0x$SD;")$([ "$PDU_TYPE" = IPv4 ] || echo " type = \"$PDU_TYPE\";") });"; echo "}"; }
+air_is() { [ "$(cat "$AIR" 2>/dev/null)" = on ] && echo on || echo off; }
+air_set() { [ "$(air_is)" = "$1" ] && return; mkdir -p "$ETC"; echo "$1" > "$AIR.new"; keepfile "$AIR" "$AIR.new"; }
+boot_is() { [ "$(systemctl is-enabled ue20.service 2>/dev/null)" = enabled ] && echo yes || echo no; }
+boot_sync() { [ "$(boot_is)" = "$START_AT_BOOT" ] || { systemctl "$([ "$START_AT_BOOT" = yes ] && echo enable || echo disable)" ue20.service > /dev/null 2>&1; sync; }; echo "connect at power-on: $(boot_is)"; }
+
+# ------------------------------------------------------------------------------------------------------------------ one board step
+# The R5 scripts are called unchanged, one step at a time. Each step is its own process: if it does not come back (a write stuck in the kernel), nothing
+# more is written to the board.
+HUNG=0; FAILS=""; TXOFF=""; WHY=""; BW=""
+bstep() { # SCRIPT STEP TIMEOUT -> 0 / 1; a step that does not come back -> exit 9
+  local o=$S/step.out r=$S/step.rc t0; rm -f "$r"; [ $HUNG = 0 ] || return 1
+  ( renice -n 0 -p "$BASHPID" > /dev/null; taskset -p -c 0-1 "$BASHPID" > /dev/null   # called by the keeper too: the agent started here must not inherit its low priority
+    env R5S1_APPROVED_A1=yes R5S1_APPROVED_A2=yes R5S_MODE=shadow R5S_SECS=0 R5S_NLOG2=8 R5S_WAIT="${R5S_WAIT:-30}" R5S_RUNID="$(cat "$S/runid")" R5S_FW=ue_r5_s2.elf R5S_AGENT=r5s2_agent \
+      R5S_AGENT_ARGS="$(cat "$P/run/agent_args")" R5S_PRINT=60 C1_PTANY="${PTANY:-0}" C1_PTKEY="$(ptkey)" C1_TEST_FLASH="$FT/bw$BW" timeout -k 5 "$3" bash "$RD/$1" "$2" > "$o" 2>&1 < /dev/null; echo $? > "$r.n"; mv "$r.n" "$r" ) 9>&- &
+  t0=$(now); while [ ! -f "$r" ]; do sleep 0.1; [ $(($(now) - t0)) -le $(($3 + 8)) ] || { HUNG=1; st "HUNG the step $1 $2 does not come back. Nothing more is written. Wait 2 min, look at dmesg, then power cycle the board"; exit 9; }; done
+  { echo "-- $1 $2 (rc $(cat "$r"))"; cat "$o"; } >> "$S/log"; [ "$(cat "$r")" = 0 ]; }
+last() { /usr/bin/grep -E '^STEP |^UEHEALTH' "$S/step.out" | tail -1 | cut -c1-300; }
+rproc() { local r; for r in "$SYS"/class/remoteproc/remoteproc*; do [ -e "$r/state" ] && echo "$(cat "$r/firmware") $(cat "$r/state")"; done; }
+u9() { timeout 10 python3 "$U20/u9ctl.py" --board 127.0.0.1 "$@" 2>&1 | tr -s ' \n' '  '; }
+ptkey() { echo "K2=$K2 conf=$(printf 'ue20 bw%s' "$BW" | md5sum | cut -c1-32)"; }   # the start tables' name: this UE's own tables of the last session at this bandwidth
+wrapper() { pids ue_radiod_wrapper.sh; }
+ours() { [ -f "$S/ours" ]; }
+envval() { sed -n "s/^$1=//p" "$P/run/ue.env" | tail -1; }
+
+# ------------------------------------------------------------------------------------------------------------------ checks (read-only)
+own() { # FILE FROZEN PACKAGE'S CHECKER: is the file one of the known ones, or damaged by a power cut during a start / stop (then it is repaired later)?
+  local x; x=$(m5 "$1"); [ "$x" = "$2" ] || case " $3 " in *" $x "*) true ;; *) false ;; esac || [ -e "$ETC/switching" ] || [ ! -s "$1" ] || ! python3 -I -c "$4" "$1" 2>/dev/null; }
+preflight() { # -> PF = every problem. Nothing is changed.
+  local x; PF=""
+  x=$(nproc --all); [ "$x" = 4 ] || PF+="  only $x of 4 CPUs came up at this boot: switch the power off and on (a reset is not enough)"$'\n'
+  x=$(cd "$P" && md5sum -c --quiet MANIFEST.md5 2>&1 | head -3); [ -z "$x" ] || PF+="  the installed package is damaged: $x"$'\n'
+  bash "$P/r5/r5f_mem_board.sh" memchk > "$S/memchk.txt" 2>&1 || PF+="  this boot did not reserve the R5's memory (boot label r5f): $(tail -1 "$S/memchk.txt" | cut -c1-200). Set 'default r5f' in /boot/extlinux/extlinux.conf"$'\n'
+  x=$(cat "$U20/bit_name" 2>/dev/null); [ "$x" = "$(cat "$P/run/bit")" ] || PF+="  wrong bitstream in $U20: '${x:-none}', this package needs $(cat "$P/run/bit")"$'\n'
+  x=$(cd "$U20" 2>/dev/null && sha256sum -c --quiet "$P/run/ue_20a.sha256" 2>&1 | head -3); [ -z "$x" ] || PF+="  files in $U20 differ from the tested ones: $x"$'\n'
+  own "$U20/ue_radiod.json" $FROZEN_J "$(for x in "$P"/radiod/ue_radiod.json*; do m5 "$x"; done | tr "\n" " ")" 'import json,sys;json.load(open(sys.argv[1]))' || PF+="  $U20/ue_radiod.json is not a file we know: not touched"$'\n'
+  own "$U20/ring_v20.py" $FROZEN_M "$(m5 "$P/r5/ring_v20.py")" 'import ast,sys;ast.parse(open(sys.argv[1]).read())' || PF+="  $U20/ring_v20.py is not a file we know: not touched"$'\n'
+  if ! ours; then
+    [ -z "$(pids nr-uesoftmodem)" ] || PF+="  a UE that ue20 did not start runs on the board"$'\n'
+    [ "$TAKE" = 1 ] || [ ! -e "$FLAG" ] || PF+="  a test run from a PC uses the board, or was cut off ($FLAG). If none runs: ue20 start --take-over"$'\n'; fi
+  x=$(rproc); case "$x" in "") ;; "ue_r5_s2.elf "*) ours || [ "$TAKE" = 1 ] || PF+="  the R5 already runs ($x), ue20 did not start it: ue20 start --take-over stops it first"$'\n' ;; *) PF+="  the R5 runs another program ($x): not touched"$'\n' ;; esac
+  x=$(df -k --output=avail "$SHM" | tail -1 | tr -d ' '); [ "${x:-0}" -ge 600000 ] || PF+="  less than 600 MB free in /dev/shm ($x kB)"$'\n'
+  [ -z "$PF" ]; }
+boot_done() {   # PYNQ's own boot script loads base.bit and the clocks: two loads at the same time hang the board. It STARTS only ~74 s after the kernel and ends at ~106 s
+  # so "inactive" alone can also mean "not yet": it must have run to its end in this boot
+  local t0 a; t0=$(now); while a=" $(systemctl show -p ActiveState -p ExecMainExitTimestampMonotonic -p LoadState bootpy.service 2>/dev/null | tr '\n' ' ')"; case "$a" in *" LoadState=not-found "*) false ;; *" ActiveState=inactive "*|*" ActiveState=failed "*|*" ActiveState=active "*) case "$a" in *" ExecMainExitTimestampMonotonic=0 "*) true ;; *) [ -n "$(pids boot.py)" ] ;; esac ;; *) true ;; esac; do
+    [ $(($(now) - t0)) -lt "${UE20_BOOT_S:-300}" ] || return 1; sleep 2; done; }
+clock_wait() {   # the daemon's heartbeat watchdog uses the wall clock: a jump during a session = "no heartbeat" = transmitter off
+  local t0; t0=$(now); while [ ! -e "$T/run/systemd/timesync/synchronized" ]; do sleep 1; [ $(($(now) - t0)) -lt "${UE20_CLOCK_S:-45}" ] || { log "no network time within ${UE20_CLOCK_S:-45} s: the time service is stopped for this session, so that the clock cannot jump under it"
+    systemctl stop systemd-timesyncd.service 2>/dev/null; touch "$S/ts_stopped"; return; }; done; }
+gate() { [ ! -e "$S/abort" ] && [ "$(air_is)" = off ]; }   # airplane mode or a stop was asked for while we start
+
+# ------------------------------------------------------------------------------------------------------------------ up
+put_file() { cp "$1" "$2.new_" && { chown --reference="$(dirname "$2")" "$2.new_" 2>/dev/null; chmod 644 "$2.new_"; keepfile "$2" "$2.new_"; }; }
+daemon_down() { local x t0; for x in $(wrapper); do kill -TERM "$x"; done; t0=$(now); while [ -n "$(wrapper)$(pids ue_radiod.py)" ]; do [ $(($(now) - t0)) -lt 80 ] || return 1; sleep 0.5; done; }
+base_up() { # the radio daemon with our bitstream, CPU isolation
+  local t t0 x c=$DLOG/wrapper_console.out; WHY="stopped during the start"
+  daemon_down || { WHY="the old radio daemon does not stop"; return 1; }
+  case "$(rproc)" in *running*) WHY="the R5 still runs: no bitstream load"; return 1 ;; esac
+  mkdir -p "$SHM/rtlat"; cp "$P/tools/rt_iso.sh" "$SHM/rt_iso.sh"; chmod 755 "$SHM/rt_iso.sh"
+  [ -s "$SHM/rtlat/orig/irq.txt" ] || bash "$SHM/rt_iso.sh" save >> "$S/log" 2>&1 || { WHY="rt_iso save"; return 1; }; chmod -R a+rX "$SHM/rtlat" 2>/dev/null   # no secrets
+  # A power cut meanwhile: "switching" stays, the next start repairs them
+  [ -e "$ETC/switching" ] || { touch "$ETC/switching"; sync -f "$ETC"; }
+  [ "$(m5 "$U20/ring_v20.py")" = "$FROZEN_M" ] || put_file "$P/radiod/ring_v20.py.frozen" "$U20/ring_v20.py" || { WHY="cannot write $U20/ring_v20.py"; return 1; }
+  rm -f "$U20/ring_v20.py.before_r5s1"; { put_file "$P/radiod/ue_radiod.json.frozen" "$U20/ue_radiod.json.before_fack0" && put_file "$P/radiod/$(prof "$BW" 6)" "$U20/ue_radiod.json"; } || { WHY="cannot write $U20/ue_radiod.json"; return 1; }
+  bstep r5s2_board.sh arm_a2 30 || { WHY="arm: $(last)"; return 1; }
+  sync -f "$U20"; mkdir -p "$DLOG"; chmod 755 "$DLOG"
+  for t in 1 2 3 4 5 6; do gate || return 1; : > "$c"
+    ( cd "$U20" || exit 1; set +u; for x in "$T"/etc/profile.d/*.sh; do . "$x"; done 2>/dev/null; export UE_LOGDIR=$DLOG
+      exec setsid nohup "$U20/ue_radiod_wrapper.sh" --rf=off -- --bit "$U20/$(cat "$P/run/bit").bit" --config ue_radiod.json $([ "$DIAG" = yes ] && echo --allow-test-mode) ) >> "$c" 2>&1 < /dev/null 9>&- &
+    t0=$(now); while ! /usr/bin/grep -qE 'UE_RADIOD_READY|UE_RADIOD_END' "$c"; do sleep 0.5; [ $(($(now) - t0)) -lt "${UE20_DAEMON_S:-240}" ] || break; done
+    /usr/bin/grep -q UE_RADIOD_READY "$c" && break
+    WHY="the radio daemon did not come up: $(/usr/bin/grep -E ' E MainThread|Fault|REFUSED' "$c" | tail -1 | cut -c1-260)"; log "$WHY (try $t)"
+    /usr/bin/grep -q 'PLL1 did not lock' "$c" && { WHY="no 10-MHz reference at J14 (GPSDO off, or the cable): the clock chip does not lock"; return 1; }
+    daemon_down || return 1; sleep "${UE20_RETRY_S:-5}"; /usr/bin/grep -q 'odd MTS FIFO offset' "$c" || [ "$t" = 1 ] || return 1; done
+  /usr/bin/grep -q UE_RADIOD_READY "$c" || return 1
+  [ -s "$SHM/ue_ring.json" ] || { WHY="the daemon wrote no /dev/shm/ue_ring.json"; return 1; }
+  bash "$SHM/rt_iso.sh" apply >> "$S/log" 2>&1; for x in $(pids ue_radiod.py); do taskset -a -p -c 3 "$x" >> "$S/log" 2>&1; done
+  x=$(u9 U9STATE); echo "$x" > "$S/u9state"
+  for t in fack_en=1 fpusch_en=1 fpusch_mode=2 fpusch_tab_reg=1 all_off=1 "mem_ue_prach_xu_ctl=$(($(envval UE_FAB_XU_WORDS) * 4))"; do case " $x " in *" $t "*) ;; *) WHY="wrong bitstream or daemon: it does not say $t"; return 1 ;; esac; done
+  prof "$BW" 6 > "$S/base"; log "radio daemon up ($(cat "$P/run/bit"), $BW MHz)"; }
+bw_first() { local b; [ "$BANDWIDTH_MHZ" = auto ] || { echo "$BANDWIDTH_MHZ"; return; }; b=$(cat "$S/next_bw" 2>/dev/null || cat "$ETC/last_bw" 2>/dev/null); [ -n "$b" ] && [ "$(prof "$b" 5)" = yes ] || b=$(awk -F'|' '!/^#/ && $5 == "yes" {print $1; exit}' "$P/run/profiles"); echo "$b"; }
+bw_next() { awk -F'|' -v b="$BW" '!/^#/ && $5 == "yes" {n++; a[n] = $1; if ($1 == b) i = n} END {print a[i % n + 1]}' "$P/run/profiles"; }
+bw_of() { # kHz of the cell's lower edge (OAI works it out from OUR centre and the width in SIB1) -> the profile with that width: the present one, else the first that auto may choose; "?PRBs" if none
+  awk -F'|' -v k="$1" -v b="$BW" '!/^#/ {n[++m] = $0; if ($1 == b) c = $2} END {r = int(2 * (c / 1000 - k) / 360 + 0.5); for (i = 1; i <= m; i++) {split(n[i], a, "|"); if (a[3] == r) {if (a[1] == b) {print b; exit} if (a[5] == "yes" && x == "") x = a[1]}} print x == "" ? "?" r : x}' "$P/run/profiles"; }
+ue_run() { # $1 = the bandwidth profile: start tables, SIM, the UE program. The R5 and the daemon stay as they are
+  local x=none b=$1 f=ue_fptab_k$K2.bin; BW=$b; echo "$BW" > "$S/bw"; gate || return 1
+  PTANY=0; if [ ! -s "$FT/bw$BW/$f" ]; then PTANY=1; [ -s "$SHM/$f" ] || cat "$FT/$f" "$FT"/bw*/"$f" 2>/dev/null | head -c 4112 > "$SHM/$f"; [ -s "$SHM/$f" ] || rm -f "$SHM/$f"; fi   # none of our own yet: another bandwidth's is a good first guess
+  if [ -f "$RD/c1s7_board.sh" ]; then bstep c1s7_board.sh ptab_in 30 && x=$(/usr/bin/grep -m1 '^C1_PTAB' "$S/step.out"); elif [ "$BW" = 100 ] && [ -s "$SHM/ue_fptab_k$K2.bin" ]; then x="C1_PTAB ok in memory"; fi
+  case "$x" in "C1_PTAB ok"*|"C1_PTAB any"*) log "start tables: $x" ;; *) log "WARNING no start tables for $BW MHz yet: this attach has the long silent gap (~185 ms of the UE's 320); the tables are kept at the next stop" ;; esac
+  rm -rf "${V:?}/run"; mkdir -p "$V/run"; sed "s/@C@/$(prof "$BW" 2)/; s/@R@/$(prof "$BW" 3)/; s/@SSB@/$(prof "$BW" 4)/" "$P/run/ue.args" > "$V/run/ue.args"; { cat "$P/run/ue.env"; [ "$DIAG" != yes ] || cat "$P/run/ue.env.diag"; } > "$V/run/ue.env"
+  [ -z "${UE20_RING_IRQ_CPU:-}" ] || echo "RFSOC_UE_RING_IRQ_CPU=$UE20_RING_IRQ_CPU" >> "$V/run/ue.env"
+  echo "$(envval UE_FAB) 0" > "$V/run/ctl.txt"; uicc > "$V/run/ue.conf"
+  ( cd "$V/run" || exit 2; echo "$BASHPID" > "$SYS/fs/cgroup/cgroup.procs" || exit 4; renice -n 0 -p "$BASHPID" > /dev/null; mapfile -t A < ue.args; set -a; . ./ue.env; set +a; ulimit -c 0
+    exec taskset -c 1-3 "$V/oaib_arm/nr-uesoftmodem" "${A[@]}" ) >> "$L" 2>&1 < /dev/null 9>&- &
+  x=$!; echo $x > "$V/run/ue.pid"; sleep 1; alive $x || { WHY="the UE program ended at once: $(scrub < "$L" | tail -1 | cut -c1-200)"; return 1; }
+  redact; now > "$S/t_ue"; st "SEARCHING $BW MHz: the first search takes ~30 s$(x=$(prof "$BW" 7); [ -z "$x" ] || echo " ($x)")"; }
+sess_up() { # R5, UE, keeper
+  local x; WHY="stopped during the start"; gate || return 1
+  x=$(python3 -I -c 'import json,sys;r=json.load(open(sys.argv[1])).get("ring_r",{});print(r.get("rr_on",0),r.get("rs_on",0))' "$SHM/ue_ring.json" 2>&1 | tail -1); [ "$x" = "1 1" ] || { WHY="the daemon has the R5's two rings off ($x)"; return 1; }
+  for x in "r5s_board.sh irqchk" "r5f_mem_board.sh memchk" "r5s_board.sh apply" "r5s_board.sh load" "r5s_board.sh check" "r5f_mem_board.sh memchk_pa"; do
+    bstep ${x% *} ${x#* } 40 || { WHY="R5: $(last)"
+      # seen once (every start failed until a reboot): the chip refuses the R5 the access to its own control register, the R5 ends before it touches the fabric
+      [ "${x#* }" != check ] || ! /usr/bin/grep -q '^ *FAULT kind' "$S/step.out" || WHY="the R5 cannot start: restart the board (sudo reboot)"; return 1; }; done; log "R5 up"
+  rm -f "$S/watch.json" "$S/watch" "$S/t_att" "$S/cell"
+  modprobe tun 2>/dev/null || log "WARNING: modprobe tun failed"   # before the UE: otherwise the kernel loads it ~20 ms after the attach; then every CPU stood still for ~2 ms and OAI lost DCIs
+  ue_run "$BW" || return 1
+  setsid nohup bash "$SELF" _keep >> "$S/keep.out" 2>&1 < /dev/null 9>&- & echo $! > "$S/keep.pid"; }
+
+# ------------------------------------------------------------------------------------------------------------------ down
+tx_off_proof() { local x; x="$(u9 U9STATE 'REGR core=ue_time reg=tx_en') "; case "$x" in *" all_off=1 "*) ;; *) return 1 ;; esac; case "$x" in *"reg=tx_en val=0x0 "*) return 0 ;; esac; return 1; }
+ue_down() { # SIGINT: OAI asks the network to deregister, waits for the answer, ends (measured 0.4 s; it gives up by itself after 5 s). Not registered: ends at once
+  local p t0 k; for p in $(pids nr-uesoftmodem); do kill -INT "$p"; t0=$(now)
+    while alive "$p"; do [ $(($(now) - t0)) -lt "${UE20_INT_S:-20}" ] || { kill -KILL "$p"; log "the UE did not end within ${UE20_INT_S:-20} s: killed (the daemon then turns the transmitter off)"; sleep 1; break; }; sleep 0.2; done
+    k="not deregistered (it was not registered, or no answer)"; /usr/bin/grep -aq 'received deregistration accept' "$L" 2>/dev/null && k="deregistered at the network"; log "UE stopped, $k"; done; }
+sess_down() { # UE, then the R5. FAILS collects what did not work
+  local p k t; p=$(cat "$S/keep.pid" 2>/dev/null); if [ "$p" != $$ ] && alive "$p" && tr '\0' ' ' < "/proc/$p/cmdline" | /usr/bin/grep -q ' _keep'; then kill -TERM "$p"; t=0; while alive "$p"; do sleep 0.2; t=$((t + 1)); [ $t -lt 25 ] || kill -KILL "$p"; done; fi; rm -f "$S/keep.pid"   # KILL: it only waits for our lock then
+  [ -n "$BW" ] || BW=$(cat "$S/bw" 2>/dev/null); ue_down
+  if [ -n "$(rproc)" ]; then [ -f "$RD/r5s2_board.sh" ] || stage_r5
+    for k in "r5s2_board.sh detach" "r5s2_board.sh quiesce" "r5s_board.sh agent_stop" "r5s_board.sh stop" "r5s_board.sh remove"; do R5S_WAIT=10 bstep ${k% *} ${k#* } 60 || FAILS+=" ${k#* }"; done
+    [ -z "$(rproc)" ] || bstep r5s_board.sh rollback 90 || FAILS+=" R5-rollback"; fi
+  rm -f "$SHM/ue_r5s2.json" "$SHM/ue_r5s2_pa.json" "$V/run/ue.conf"
+  if [ -n "$BW" ] && [ -f "$RD/c1s7_board.sh" ] && /usr/bin/grep -aq 'lines written and committed' "$L" 2>/dev/null; then bstep c1s7_board.sh ptab_out 30 || log "start tables not kept: $(last)"; fi
+  save_logs; }
+save_logs() { [ -s "$L" ] || return 0; mkdir -p "$S/last"; tail -c 8000000 "$L" | scrub > "$S/last/ue.log"; tail -c 2000000 "$SHM/r5s_alog_r5.log" > "$S/last/agent.log" 2>/dev/null; tail -c 2000000 "$DLOG/wrapper_console.out" > "$S/last/daemon.log" 2>/dev/null; rm -f "$L"; }
+scrub() { sed -E 's/(Ki=|OPc=)[0-9A-Fa-f]+/\1********/g; /^ *(kausf|kseaf|kamf|knas_int|knas_enc|kgnb|key|opc)[a-z_]* *:/Id'; }
+redact() { # OAI writes Ki and OPc into its log at the start: overwritten in place (same length)
+  python3 -I - "$L" <<'PY'
+import re, sys
+with open(sys.argv[1], "r+b") as f:
+    d = f.read(400000)
+    for m in re.finditer(rb"(?:Ki|OPc)=([0-9A-Fa-f]+)", d): f.seek(m.start(1)); f.write(b"*" * len(m.group(1)))
+PY
+}
+base_down() { # daemon, isolation, files: the board as after a boot
+  case "$(rproc)" in *running*) FAILS+=" R5-still-runs(daemon-kept)"; return ;; esac
+  if [ -n "$(wrapper)" ]; then daemon_down || FAILS+=" daemon"; /usr/bin/grep -q 'UE_RADIOD_END rc=0' "$DLOG/wrapper_console.out" 2>/dev/null && TXOFF=yes || FAILS+=" daemon-end-not-clean"; elif [ ! -e "$S/base" ]; then TXOFF=yes; fi
+  [ -s "$SHM/rtlat/orig/irq.txt" ] && [ -f "$SHM/rt_iso.sh" ] && bash "$SHM/rt_iso.sh" restore >> "$S/log" 2>&1
+  [ -f "$RD/r5s2_board.sh" ] || stage_r5; bstep r5s2_board.sh disarm 30 || FAILS+=" disarm"
+  put_file "$P/radiod/ue_radiod.json.frozen" "$U20/ue_radiod.json" && rm -f "$U20/ue_radiod.json.before_fack0" || FAILS+=" json"
+  [ "$(m5 "$U20/ring_v20.py")" = "$FROZEN_M" ] || put_file "$P/radiod/ring_v20.py.frozen" "$U20/ring_v20.py" || FAILS+=" ring_v20.py"
+  sync -f "$U20"; rm -f "$ETC/switching"; rm -rf "${V:?}"; rm -f "$S/base" "$S/ours" "$SHM"/ue_20a_logs/ue_radiod_*.log "$SHM"/ue_20a_logs/wrapper_*.log; rm -rf "${DLOG:?}" "$SHM/r5s_alog_r5.log"; chmod a+r "$SHM"/ue_fptab_k*.bin* 2>/dev/null   # readable for everybody again
+  [ ! -e "$S/ts_stopped" ] || { systemctl start systemd-timesyncd.service; rm -f "$S/ts_stopped"; }; }
+stage_r5() { rm -rf "${RD:?}"; mkdir -p "$RD"; cp "$P"/r5/* "$RD/"; chmod 755 "$RD"/*; }
+stage() { stage_r5; rm -rf "${V:?}"; mkdir -p "$V"; cp -a "$P/ue/." "$V/"; chmod 755 "$V/oaib_arm/nr-uesoftmodem"; cp "$P"/tools/c1_*.py "$S/"; }
+oled_on() { # the display's own small process (the lowest priority, CPU 0, never in the UE's way); it reads the state file
+  [ "$OLED" = yes ] || { [ -z "$(pids ue20_oled.py)" ] || kill $(pids ue20_oled.py); return 0; }; [ -z "$(pids ue20_oled.py)" ] || return 0
+  cp "$P/tools/ue20_oled.py" "$S/"; setsid nohup taskset -c 0 nice -n 19 python3 -I "$S/ue20_oled.py" "$S" >> "$S/oled.log" 2>&1 < /dev/null 9>&- & }
+
+# ------------------------------------------------------------------------------------------------------------------ the router (CPE=on): tools/ue20_cpe.py does it all, this only starts and ends it
+cpe_run() { local p; p=$(cat "$S/cpe.pid" 2>/dev/null); alive "$p" && tr '\0' ' ' < "/proc/$p/cmdline" | /usr/bin/grep -q 'ue20_cpe.py run '; }
+cpe_off() { # it takes everything back itself; "undo" is for one that was killed
+  local t; if cpe_run; then kill -TERM "$(cat "$S/cpe.pid")"; t=$(now); while cpe_run; do sleep 0.2; [ $(($(now) - t)) -lt "${UE20_CPE_S:-15}" ] || kill -KILL "$(cat "$S/cpe.pid")"; done; fi
+  if [ -e "$S/cpe/undo.json" ]; then python3 -IS "$S/cpe/ue20_cpe.py" undo "$S/cpe" >> "$S/log" 2>&1 || { FAILS+=" router"; return; }; fi
+  [ ! -d "$S/cpe" ] || log "router off, the network port is as before"; rm -rf "${S:?}/cpe" "$S/cpe.pid"; }
+cpe_on() {   # before the UE starts: loading kernel modules during a session stops every CPU for 1-2 ms. It goes on in airplane mode and while the UE searches: the device keeps its address and ssh
+  local a i; [ "$CPE" = on ] || { cpe_off; return 0; }
+  a="run $S/cpe --port ${UE20_CPE_PORT:-eth0} --net $CPE_NET --dns $CPE_DNS --devices $CPE_DEVICES --rps ${UE20_CPE_RPS:-1}"; cpe_run && [ "$(cat "$S/cpe/args" 2>/dev/null)" = "$a" ] && return 0
+  cpe_off; mkdir -p "$S/cpe"; cp -r "$P/cpe" "$S/cpe/bin"; chmod 755 "$S/cpe/bin/xtables-legacy-multi"; cp "$P/tools/ue20_cpe.py" "$S/cpe/"; echo "$a" > "$S/cpe/args"
+  # shellcheck disable=SC2086
+  setsid nohup taskset -c 0 nice -n 10 python3 -IS "$S/cpe/ue20_cpe.py" $a >> "$S/cpe/out" 2>&1 < /dev/null 9>&- & echo $! > "$S/cpe.pid"
+  for i in {1..75}; do [ ! -s "$S/cpe/state" ] || break; cpe_run || break; sleep 0.2; done; log "router: $(cat "$S/cpe/state" 2>/dev/null || tail -1 "$S/cpe/out")"; }
+
+# ------------------------------------------------------------------------------------------------------------------ the keeper
+NEWRE='State = NR_RRC_CONNECTED|RRC moved into IDLE|T31[01] expired|Received Authentication Reject|Registration Reject cause|PDU Session Establishment reject|Received Registration Accept|Initial sync successful|Initial cell selection: dl_frequency|arm state at|r5s2: window armed'
+klock() { lock 240; gate || exit 0; }   # before the keeper changes anything: not while a command works; after "stop" / "airplane on" the command does the rest
+ready_line() { echo "$(ip4 oaitun_ue1) $BW MHz"; }
+fail() { FAILS=""; TXOFF=""; klock; log "STOPPING: $*"; sess_down; base_down; st "FAILED $*${FAILS:+ (left over:$FAILS)}"; exit 5; }
+retry() { # a lost link: take the session down and connect again, at most 5 times an hour
+  local t n; [ "$RECONNECT" = yes ] || fail "$*"; t=$(now); n=$(awk -v t="$t" '$1 > t - 3600' "$S/retries" 2>/dev/null | wc -l); [ "$n" -lt 5 ] || fail "$* (6 times within an hour)"
+  echo "$t" >> "$S/retries"; FAILS=""; TXOFF=""; klock; log "connecting again ($((n + 1)) of 5 in this hour): $*"; sess_down; [ "$AIRPLANE_FAST" = yes ] && [ -z "$FAILS" ] || base_down
+  flock -u 9; exec 9>&-; exec bash "$SELF" _start 0; }
+fault() { # a rule that no load and no known single event explains: transmitter off, everything down, a new start - at most 2 in an hour, then off until the user acts
+  local n; n=$(hour faults); [ "$RECONNECT" = yes ] || fail "$*"; [ "$n" -lt 2 ] || fail "$* (3 times within an hour)"
+  now >> "$S/faults"; FAILS=""; TXOFF=""; klock; log "A FAULT, starting again ($((n + 1)) of 2 in this hour): $*"; sess_down; rm -rf "${S:?}/fault$((n + 1))"; cp -r "$S/last" "$S/fault$((n + 1))"; base_down   # the logs stay in /dev/shm/ue20/fault1, fault2
+  [ -z "$FAILS" ] || { st "FAILED $* (left over:$FAILS)"; exit 5; }; flock -u 9; exec 9>&-; exec bash "$SELF" _start 0; }
+rot() { local f; for f in "$L" "$SHM/r5s_alog_r5.log" "$DLOG"/ue_radiod_*.log "$DLOG"/wrapper_*.log "$DLOG/wrapper_console.out" "$S/log" "$S/keep.out"; do [ -f "$f" ] && [ "$(stat -c %s "$f")" -gt "${UE20_ROT:-24000000}" ] || continue; cp "$f" "$f.1" && : > "$f"; [ "$f" != "$L" ] || OFF=0; done; }   # every writer appends
+bw_switch() { # $1 = profile, $2 why. Only before the registration: nothing to tell the network, so it ends at once (the first transmission comes ~1.8 s after SIB1)
+  klock; log "bandwidth: $2 -> profile $1"; kill -KILL "$UP" 2>/dev/null; while alive "$UP"; do sleep 0.1; done; sleep 1; save_logs
+  echo x >> "$S/switches"; [ "$(wc -l < "$S/switches")" -le 4 ] || { flock -u 9; fail "there is a cell, but no bandwidth profile can read it (4 changes)"; }
+  if [ "$(prof "$1" 6)" != "$(cat "$S/base")" ]; then   # the daemon reads the board json only when it loads the bitstream (40 MHz: the fabric's N_TA_offset is half as many samples): the full way
+    echo "$1" > "$S/next_bw"; FAILS=""; TXOFF=""; sess_down; base_down; flock -u 9; exec 9>&-; exec bash "$SELF" _start 0; fi
+  ue_run "$1" || fail "$WHY"; UP=$(cat "$V/run/ue.pid"); OFF=0; seen=0; flock -u 9; }
+keep() { local y r rl="" nh=0 lp=0 us=0 u tl=0 tw x l n=0 conn=0 reg="" armf=0 win=0 idle=0 blind=0 tfin="" U t00 seen=0 c tick; BW=$(cat "$S/bw"); UP=$(cat "$V/run/ue.pid"); t00=$(cat "$S/t_ue"); OFF=0
+  renice -n 10 -p $$ > /dev/null; taskset -p -c "${UE20_KCPU:-0}" $$ > /dev/null; trap 'exit 0' TERM INT
+  while :; do
+    if ! alive "$UP"; then x=$(/usr/bin/grep -aE 'Assertion|Registration Reject cause' "$L" | tail -1 | cut -c1-200); case "$x" in *"Registration Reject"*) fail "the network refuses the registration: ${x##*cause: } (IMSI unknown to the core, or slice / network code wrong)" ;; *) retry "the UE program ended: ${x:-no reason in its log}" ;; esac; fi
+    [ -n "$(wrapper)" ] || fail "the radio daemon ended: $(tail -1 "$DLOG/wrapper_console.out" | cut -c1-200)"
+    for c in 1 2 3 4 5; do x=$(stat -c %s "$L"); [ "$x" = 0 ] || [ -n "$(tail -c "+$x" "$L" | head -c 1 | tr -d '\n')" ] || break; sleep 0.05; done   # up to the end of a line: half a line would be lost for both looks
+    [ "$x" -ge "$OFF" ] || OFF=0; c=""
+    while IFS= read -r l; do case "$l" in
+      *"Received Authentication Reject"*) fail "the network refuses this SIM: KEY or OPC is wrong for this IMSI (ue20 config set KEY, ue20 config set OPC)" ;;
+      *"Registration Reject cause"*) fail "the network refuses the registration: ${l##*cause: } (IMSI unknown to the core, or slice / network code wrong)" ;;
+      *"Establishment reject"*) fail "the network refuses the data session: DNN '$DNN' or slice SST $SST SD ${SD:-none} is not allowed for this IMSI" ;;
+      *"Received Registration Accept"*) reg=$(now) ;; *"Initial sync successful"*) seen=$(now) ;;
+      *"Initial cell selection: dl_frequency="*) c=${l##*dl_frequency=}; c=$(bw_of "${c%% *}") ;;
+      *"State = NR_RRC_CONNECTED"*) conn=1; idle=0 ;; *"moved into IDLE"*|*"T310 expired"*|*"T311 expired"*) conn=0; idle=1 ;;
+      *"arm state at"*": armed ("*) armf=1 ;; *"arm state at"*) armf=0 ;; *"r5s2: window armed"*) win=1 ;; esac
+    done < <(tail -c +$((OFF + 1)) "$L" | head -c $((x - OFF)) | /usr/bin/grep -aE "$NEWRE"); OFF=$x
+    if [ -n "$c" ] && [ -z "$tfin" ]; then echo "$c" > "$S/cell"; seen=-1   # SIB1 is read: the carrier's width is known (2 x (centre - lower edge) / 360 kHz = PRBs)
+      case "$c" in "$BW") ;; \?*) fail "the cell has ${c#\?} PRBs: no profile for that" ;; *) [ "$BANDWIDTH_MHZ" = auto ] || fail "the cell is $c MHz wide, the settings say BANDWIDTH_MHZ=$BANDWIDTH_MHZ (auto finds out by itself)"; bw_switch "$c" "the cell is $c MHz wide, we looked with $BW"; continue ;; esac; fi
+    tick=${UE20_TICK:-2}; if [ -z "$tfin" ]; then
+      if [ -n "$(ip4 oaitun_ue1)" ] && [ $conn = 1 ]; then   # the order: healthy for 8 s, then the R5's files, then the agent
+        klock; st "ATTACHED $(ready_line) after $(($(now) - t00)) s; the R5 takes over in ~30 s"; now > "$S/t_att"
+        bstep r5s2_board.sh uemark 10; if bstep r5s2_board.sh uehealth 40; then bstep r5s2_board.sh s2_files 30 && bstep r5s_board.sh agent 30 || fail "R5: $(last)"; tfin=$(now)
+          if [ "$(envval UE_FAB_LOCK_PI)" != "" ]; then x=$(/usr/bin/grep -aom1 '\[lockpi\] .*' "$L" | cut -c1-200); case "$x" in "") log "WARNING: no [lockpi] line: are OAI's locks made with priority inheritance?" ;; *"NOT AS ASKED"*) log "WARNING: the system refused priority inheritance: $x" ;; *) log "$x" ;; esac; fi
+        else log "the link was not stable: $(last)"; st "SEARCHING again"; rm -f "$S/t_att"; fi; flock -u 9; continue
+      elif [ -n "$reg" ] && [ $(($(now) - reg)) -gt "${UE20_PDU_S:-30}" ]; then fail "registered, but no data session within ${UE20_PDU_S:-30} s: is DNN '$DNN' or slice SST $SST SD ${SD:-none} wrong?"
+      elif [ "$SEARCH_MAX_MIN" != 0 ] && [ $(($(now) - t00)) -gt $((SEARCH_MAX_MIN * ${UE20_MIN_S:-60})) ]; then fail "no cell in $SEARCH_MAX_MIN min (gNB off? antenna?)"
+      elif [ "$BANDWIDTH_MHZ" = auto ] && [ -z "$reg" ] && [ $seen -gt 0 ] && [ $(($(now) - seen)) -gt "${UE20_SIB_S:-20}" ]; then
+        x=$(bw_next); [ "$x" = "$BW" ] || { bw_switch "$x" "a cell is there, but its SIB1 cannot be read with $BW MHz"; continue; }; seen=0; fi   # no cell at all: no change, every profile looks at the same SSB frequency
+      tick=${UE20_TICK:-0.5}
+    else
+      case "$(state)" in ATTACHED*) if [ $armf = 1 ] && [ $win = 1 ]; then st "READY $(ready_line): the fabric sends the uplink, the R5 the downlink jobs; $(($(now) - t00)) s after the UE's start"; rm -f "$S/switches"; [ "$(cat "$ETC/last_bw" 2>/dev/null)" = "$BW" ] || { echo "$BW" > "$ETC/last_bw.new"; keepfile "$ETC/last_bw" "$ETC/last_bw.new"; }
+        elif [ $(($(now) - tfin)) -gt "${UE20_ARM_S:-120}" ]; then retry "attached, but after ${UE20_ARM_S:-120} s: fabric armed $armf, R5 window $win"; fi ;; esac
+      [ -n "$(pids r5s2_agent)" ] || retry "the R5's agent ended"
+      [ $idle = 0 ] || retry "the cell was lost (gNB restarted, or out of range)"
+      if [ "$WATCH" != off ] && [ $((n % ${UE20_WN:-5})) = 0 ]; then   # the safety rules (c1_watch.py), here on the board
+        x=$(now); tl=$((x - ${tw:-$x})); tw=$x
+        y=$(tail -c 400000 "$L" | /usr/bin/grep -a 'ue_fab. STATS' | tail -1); r=$(fld fp_nohook "$y"); r=${r:-$nh}; u=$(fld fp_unseen "$y"); u=${u:-$us}; [ "$r" -ge "$nh" ] && [ "$u" -ge "$us" ] || { nh=0; lp=0; us=0; }
+        while [ "$nh" -lt "$r" ]; do nh=$((nh + 1)); if [ "$u" -gt "$us" ] && [ "$(x=$(lagmax); echo "${x:-0}")" -ge 2000 ]; then us=$((us + 1)); lp=$((lp + 1)); now >> "$S/latepair"; log "written down: the A53 was $(lagmax) us behind, one uplink grant was counted twice as unmatched ($lp in this session, $(hour latepair) in this hour)"; [ "$(hour latepair)" -lt 100 ] || nh=$r; continue; fi; now >> "$S/odd"; log "written down: the fabric sent an uplink grant that OAI did not know ($nh in this session, $(hour odd) in this hour; DCI lists that came too late: $(fld dci_missing "$y"))"; [ "$(hour odd)" -lt 100 ] || nh=$r; done
+        x=$(printf '%s\n' "$y" | timeout 20 python3 -I "$S/c1_watch.py" "$S/watch.json" --mode authority --k2 "$K2" --rx2tx "$(envval UE_FAB_RX2TX)" 2>&1 | tail -1); echo "$(date -u +%T) $x" > "$S/watch"
+        case "$x" in STOP_RULE*) if [ "$WATCH" = stop ] && busy_only "${x#STOP_RULE }"; then log "busy, only written down (the A53 is at its limit, nothing was wrong): ${x#STOP_RULE }"; n=$((n + 1)); sleep "$tick"; continue; fi
+          r=${x#STOP_RULE }; if [ "$WATCH" = stop ] && minor "$r" "$y"; then [ "$r" = "$rl" ] || log "only written down (a single event, its cause is known): $r"; rl=$r; blind=0; n=$((n + 1)); sleep "$tick"; continue; fi
+          log "$x"; if [ "$WATCH" = stop ]; then U=$(printf '%s\n' "${x#STOP_RULE }" | tr ';' '\n' | /usr/bin/grep -vE '^ *(a random access after the arm|not armed any more)' | head -1); [ -n "$U" ] || retry "link lost: ${x#STOP_RULE }"; fault "stop rule: ${x#STOP_RULE }"; fi ;;
+          WATCH*) blind=0 ;; *) blind=$((blind + 1)); [ $blind -lt 4 ] || [ "$WATCH" = log ] || retry "no new numbers from the UE for ~$((blind * 10)) s: ${x:0:120}" ;; esac; fi
+    fi
+    [ $n != 4 ] || redact; if [ $((n % 15)) = 0 ]; then rot; if [ "$CPE" = on ] && ! cpe_run; then case "$(cat "$S/cpe/state" 2>/dev/null)" in FAILED*) ;; *) log "the router helper is gone: started again"; cpe_on ;; esac; fi; fi; n=$((n + 1)); sleep "$tick"; done; }
+
+# ------------------------------------------------------------------------------------------------------------------ commands
+lock() { mkdir -p "$S"; exec 9> "$S/lock"; flock -w "$1" 9 || { [ "$C" = _keep ] && exit 0; die 3 "another ue20 command is at work (waited $1 s)"; }; }
+start() { # $1 wait, $2 dry, $3 boot
+  local w=$1 x fast=0; mkdir -p "$S"; [ -s "$S/runid" ] || echo ue20 > "$S/runid"
+  cfg_check || { cfg_bad ", nothing started"; [ "$3" = 0 ] || { st "FAILED settings: $(printf '%s' "$CE" | head -1 | cut -c3-)"; OLED=yes; oled_on; }; exit 1; }
+  if [ "$2" = 1 ]; then preflight && x=OK || x="NOT OK:"$'\n'"$PF"; echo "checks (read-only): $x"; echo "airplane mode $(air_is), state $(state), first bandwidth $(bw_first), router (CPE) $CPE"
+    echo "start would: wait for PYNQ's boot script and the network time -> copy $(du -sm "$P" | cut -f1) MB to /dev/shm -> save + isolate the CPUs -> daemon with $(cat "$P/run/bit") (~40 s) -> R5 (~6 s) -> UE (~4 s + ~30 s first search + ~2 s attach) -> 8 s health -> agent -> R5 window (~25 s)"; [ "$x" = OK ] && exit 0; exit 4; fi
+  if [ "$(air_is)" = on ]; then echo "ue20: airplane mode is on, not connecting (ue20 airplane off)"; [ "$3" = 0 ] || { st "AIRPLANE mode on (kept from before the reboot)"; oled_on; cpe_on; exit 0; }; exit 4; fi
+  lock 2; case "$(state)" in HUNG*) die 9 "$(state)" ;; esac
+  if alive "$(cat "$S/keep.pid" 2>/dev/null)" && [ -n "$(pids nr-uesoftmodem)" ]; then echo "already running: $(state)"; flock -u 9; wait_ready "$w"; fi
+  echo "ue20_$(date -u +%Y%m%d_%H%M%S)" > "$S/runid"; rm -f "$S/abort"; [ "$C" = _start ] || rm -f "$S/switches" "$S/next_bw"; BW=$(bw_first); rm -f "$S/next_bw"; st "STARTING $BW MHz"; oled_on
+  if ours && [ "$(cat "$S/base" 2>/dev/null)" = "$(prof "$BW" 6)" ] && [ "$AIRPLANE_FAST" = yes ] && [ -z "$(pids nr-uesoftmodem)" ] && [ -n "$(wrapper)" ] && [ -z "$(rproc)" ]; then fast=1; log "the radio daemon is still up: the short way"; fi
+  if [ $fast = 0 ]; then
+    boot_done || { st "FAILED PYNQ's boot script did not finish within 5 min: nothing started"; exit 4; }
+    preflight || { st "FAILED refused, nothing changed: $(printf '%s' "$PF" | head -1 | sed 's/^ *//')"; printf 'ue20: refused, nothing changed:\n%s' "$PF"; exit 4; }
+    if ours || [ "$TAKE" = 1 ]; then log "cleaning up what an earlier run left"; x=$BW; BW=$(cat "$S/bw" 2>/dev/null); sess_down; base_down; BW=$x; [ -z "$FAILS" ] || { st "FAILED cleaning up:$FAILS"; exit 5; }; fi
+    cpe_on; clock_wait; touch "$S/ours"; stage; base_up || give_up; fi
+  [ $fast = 0 ] || cpe_on; sess_up || { if [ $fast = 1 ] && gate; then log "the short way failed ($WHY): the full way"; sess_down; base_down; flock -u 9; exec 9>&-; exec bash "$SELF" _start "$w"; fi; give_up; }
+  flock -u 9; wait_ready "$w"; }
+give_up() { local w=$WHY; sess_down; base_down; if gate; then st "FAILED $w${FAILS:+ (left over:$FAILS)}"; exit 5; fi; rm -f "$S/abort"; if [ "$(air_is)" = on ]; then st "AIRPLANE mode on, the start was broken off"; else st "OFF the start was broken off"; fi; exit 11; }
+wait_ready() { local t0 s; [ "$1" != 0 ] || exit 0; exec 9>&-; t0=$(now); while s=$(state); do case "$s" in READY*) echo "ue20: $s"; exit 0 ;; FAILED*|HUNG*) echo "ue20: $s"; exit 12 ;; OFF*|AIRPLANE*) echo "ue20: $s"; exit 11 ;; esac
+    [ $(($(now) - t0)) -lt "$1" ] || { echo "ue20: not ready after $1 s, it goes on in the background: $s"; exit 10; }; sleep 1; done; }
+stop() { # $1 full | fast, $2 the state to write
+  mkdir -p "$S"; [ -s "$S/runid" ] || echo ue20_stop > "$S/runid"; touch "$S/abort"; lock 300; case "$(state)" in HUNG*) die 9 "$(state)" ;; esac; cfg_read; FAILS=""; TXOFF=""
+  if ! ours; then rm -f "$S/abort"; [ -z "$(pids nr-uesoftmodem)" ] || die 4 "a UE runs that ue20 did not start: not touched"; [ "${2%% *}" = AIRPLANE ] || cpe_off; [ -z "$FAILS" ] || { st "FAILED at the stop:$FAILS"; exit 5; }; case "$(state)" in "OFF shutting"*) ;; *) st "$2" ;; esac; return 0; fi
+  if [ "$1" = fast ] && [ -e "$S/base" ] && [ -n "$(wrapper)" ]; then sess_down; if [ -z "$FAILS" ] && tx_off_proof; then TXOFF=yes; else log "the short way is not clean:${FAILS:- no proof that the transmitter is off}: taking everything down"; FAILS=""; base_down; fi
+  else sess_down; base_down; fi
+  rm -f "$S/abort"; if [ "$TXOFF" = yes ]; then log "the transmitter is off (confirmed by $([ -n "$(wrapper)" ] && echo "the fabric's registers" || echo "the daemon's clean end"))"; else log "WARNING: not confirmed that the transmitter is off"; FAILS+=" transmitter-off-not-confirmed"; fi
+  [ "${2%% *}" = AIRPLANE ] || cpe_off   # last: an ssh session through the router's address ends here
+  [ -z "$FAILS" ] || { st "FAILED at the stop:$FAILS"; exit 5; }; st "$2"; }
+status() { local s u x i a; s=$(state); [ "${1:-}" != --brief ] || { echo "$s"; return; }
+  cfg_read; BW=$(cat "$S/bw" 2>/dev/null); echo "state      $s"; echo "airplane   $(air_is)      connect at power-on: $(boot_is)      board up $(($(now) / 60)) min, $(nproc --all) CPUs, ssh $(ip4 eth0)"
+  u=$(cat "$V/run/ue.pid" 2>/dev/null); if alive "$u"; then echo "UE         running for $((($(now) - $(cat "$S/t_ue")) / 60)) min$([ -s "$S/t_att" ] && echo ", attached for $((($(now) - $(cat "$S/t_att")) / 60)) min"), IP $(x=$(ip4 oaitun_ue1); echo "${x:-none}")"
+    echo "cell       profile $BW MHz (setting $BANDWIDTH_MHZ), the cell says $(x=$(cat "$S/cell" 2>/dev/null); echo "${x:-nothing yet}")"
+    x=$(tail -c 400000 "$L" 2>/dev/null | /usr/bin/grep -a 'ue_fab. STATS' | tail -1); a="the fabric is NOT armed"; case " $x " in *" fp_arm=2 "*) a="fabric armed (sends the uplink)" ;; esac; case "$x" in *" r5s2=1/1/"*) a+=", the R5 sends the downlink jobs" ;; *) case "$s" in READY*) a+=", the R5 has just taken over the downlink jobs" ;; *) a+=", the R5's window is not open" ;; esac ;; esac; echo "fast path  $a"
+    i=$(/usr/bin/grep -aoE ' rec k[0-9].* DCI [0-9]+\.[0-9]+ UL [0-9]+\.[0-9]+ ' "$L" 2>/dev/null | head -400 | awk '{for (j = 1; j < NF; j++) {if ($j == "DCI") split($(j + 1), d, "."); if ($j == "UL") split($(j + 1), e, ".")} k = ((e[1] * 20 + e[2]) - (d[1] * 20 + d[2]) + 20480) % 20480; if (m == "" || k < m) m = k} END {print m}'); [ -z "$i" ] || echo "gNB        smallest K2 seen: $i (settings: $K2$([ "$i" = "$K2" ] || echo ', NOT the same'))"
+    [ ! -s "$S/watch" ] || echo "watcher    $(cut -c1-200 "$S/watch")"
+  else echo "UE         not running"; fi
+  echo "daemon     $([ -n "$(wrapper)" ] && echo up || echo off)      R5 $(x=$(rproc); echo "${x:-off}")      agent $([ -n "$(pids r5s2_agent)" ] && echo up || echo off)      display $([ -n "$(pids ue20_oled.py)" ] && echo on || echo off)"
+  [ "$CPE" = off ] && [ ! -d "$S/cpe" ] || echo "router     $(cat "$S/cpe/state" 2>/dev/null || echo "CPE=$CPE, starts with the next connect")"
+  [ ! -s "$S/retries" ] || echo "reconnects $(wc -l < "$S/retries") since power-on"
+  [ ! -s "$S/faults" ] || echo "faults     $(wc -l < "$S/faults") since power-on, $(hour faults) in the last hour (logs: $S/fault1, fault2)"
+  case "$s" in READY*) return 0 ;; FAILED*|HUNG*) return 12 ;; OFF*|AIRPLANE*) return 11 ;; *) return 10 ;; esac; }
+install() { local n=$OPT.new; [ "$P" != "$OPT" ] || die 1 "run it from the copied package directory"; (cd "$P" && md5sum -c --quiet MANIFEST.md5) || die 1 "the package is damaged: nothing installed"
+  ! ours && [ ! -d "$S/cpe" ] || die 4 "ue20 runs: ue20 stop first"; mkdir -p "$(dirname "$OPT")" "$ETC"; rm -rf "${OPT:?}.new"; cp -r "$P" "$n"; [ -n "$T" ] || chown -R root:root "$n"; find "$n" -type d -exec chmod 755 {} +; find "$n" -type f -exec chmod 644 {} +; chmod 755 "$n/ue20"; sync -f "$n"
+  rm -rf "${OPT:?}.prev"; [ ! -d "$OPT" ] || mv "$OPT" "$OPT.prev"; mv "$n" "$OPT"; mkdir -p "$T/usr/local/bin" "$(dirname "$UNIT")"; ln -sfn "$OPT/ue20" "$T/usr/local/bin/ue20"; cmp -s "$OPT/ue20.service" "$UNIT" || { cp "$OPT/ue20.service" "$UNIT"; chmod 644 "$UNIT"; systemctl daemon-reload; }; sync
+  echo "installed in $OPT (the one before: $OPT.prev). Connect at power-on: $(boot_is). Settings: $([ -f "$CF" ] && echo "$CF is there" || echo "none yet -> ue20 config edit")"; }
+uninstall() { ! ours && [ ! -d "$S/cpe" ] || die 4 "ue20 runs: ue20 stop first"; systemctl disable ue20.service 2>/dev/null; [ -z "$(pids ue20_oled.py)" ] || kill $(pids ue20_oled.py); rm -f "$UNIT" "$T/usr/local/bin/ue20"; systemctl daemon-reload; rm -rf "${OPT:?}" "${OPT:?}.prev"; echo "removed; the settings stay in $ETC (they hold the SIM's key: delete them by hand)"; }
+
+C=${1:-status}; shift || true; TAKE=0; W=240; DRY=0; BOOT=0; PF=""; CE=""
+case "$C" in help|-h|--help) sed -n '2,/^set -u/p' "$SELF" | sed '$d; s/^# \{0,1\}//'; exit 0 ;; esac
+[ -n "$T" ] || [ "$(id -u)" = 0 ] || { echo "ue20: run it with sudo"; exit 1; }
+case "$C" in
+start|connect|_start) [ "$C" != connect ] || air_set off; [ "$C" != _start ] || { W=${1:-0}; shift; renice -n 0 -p $$ > /dev/null; taskset -p -c 0-1 $$ > /dev/null; }   # _start comes from the keeper: not its low priority / single CPU
+  while [ $# -gt 0 ]; do case "$1" in --wait) W=${2:-}; shift; [[ "$W" =~ ^[0-9]{1,5}$ ]] || { echo "--wait needs seconds"; exit 1; } ;; --dry) DRY=1 ;; --take-over) TAKE=1 ;; --boot) BOOT=1 ;; *) echo "unknown option $1"; exit 1 ;; esac; shift; done
+  [ "$C" = _start ] || [ $DRY = 1 ] || [ ! -d "$S" ] || now > "$S/t_man"
+  start "$W" $DRY $BOOT ;;
+stop) stop full OFF ;;
+disconnect) air_set on; cfg_read; stop "$([ "$AIRPLANE_FAST" = yes ] && echo fast || echo full)" "AIRPLANE mode on"; oled_on ;;
+airplane) case "${1:-}" in on) exec bash "$SELF" disconnect ;; off) shift; exec bash "$SELF" connect "$@" ;; "") echo "airplane mode is $(air_is)" ;; *) echo "ue20 airplane on|off"; exit 1 ;; esac ;;
+poweroff) stop full "OFF shutting down: wait 10 s, then switch the power off"; sleep "${UE20_OLED_S:-4}"; sync; systemctl poweroff ;;
+status) status "$@" ;;
+config) cfg_cmd "$@" ;;
+boot) case "${1:-}" in on) cfg_cmd set START_AT_BOOT yes ;; off) cfg_cmd set START_AT_BOOT no ;; *) echo "connect at power-on: $(boot_is)" ;; esac ;;
+install) install ;; uninstall) uninstall ;;
+_keep) cfg_check; keep ;;
+*) echo "ue20: unknown command '$C' (ue20 help)"; exit 1 ;;
+esac

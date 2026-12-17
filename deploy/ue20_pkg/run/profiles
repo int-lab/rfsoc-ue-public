@@ -1,0 +1,7 @@
+# name|carrier centre Hz|PRBs (30 kHz)|--ssb (first subcarrier of the SSB)|chosen by BANDWIDTH_MHZ=auto|daemon settings|note shown while searching
+# The SSB of all lines is at 3699.84 MHz, so the search finds the cell with any of them; auto then reads the carrier's width from SIB1.
+# It cannot tell 40 from 40a (same width, centres 30 kHz apart): only one of them may say yes here, the one that the gNB uses.
+# Tested on the air: 100 and 40. Another carrier centre = one more line with auto = no (not tested).
+100|3700020000|273|1512|yes|ue_radiod.json|
+40|3699990000|106|511|yes|ue_radiod.json|
+40a|3700020000|106|510|no|ue_radiod.json|40 MHz around 3700.02 MHz: not tested on the air

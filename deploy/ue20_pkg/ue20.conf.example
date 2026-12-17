@@ -1,0 +1,40 @@
+# /etc/ue20/ue20.conf - the settings of the stand-alone UE (owner root, mode 600: it holds the SIM's secret key).
+# Change it with:  sudo ue20 config edit    or    sudo ue20 config set DNN internet    (KEY and OPC: sudo ue20 config set KEY, then type it)
+# A change takes effect at the next connect:  sudo ue20 airplane on; sudo ue20 airplane off
+# Every value below is an EXAMPLE, not a real SIM.
+
+# --- the SIM
+IMSI=001010000000000
+MNC_DIGITS=2          # digits of the network code inside the IMSI (2 or 3)
+KEY=00000000000000000000000000000000
+OPC=00000000000000000000000000000000
+
+# --- the data network
+DNN=internet          # = APN
+SST=1                 # slice type
+SD=                   # slice differentiator: empty, or 6 hexadecimal digits
+PDU_TYPE=IPv4         # IPv4 or IPv4v6
+
+# --- the cell
+BANDWIDTH_MHZ=auto    # auto = read it from the cell (100 or 40 MHz). Or fixed: 100, 40, 40a (40 MHz around 3700.02 MHz: not tested on the air)
+BAND=78               # fixed in this version
+FREQ_MHZ=auto         # carrier centre, fixed per bandwidth in this version: 100 -> 3700.02, 40 -> 3699.99, 40a -> 3700.02
+K2=2                  # fixed by the installed package; the gNB's min_rxtxtime must be the same
+
+# --- behaviour
+START_AT_BOOT=no      # yes = connect by itself after power-on
+SEARCH_MAX_MIN=0      # give up the search after so many minutes, 0 = never
+RECONNECT=yes         # connect again after a lost link, at most 5 times an hour
+AIRPLANE_FAST=no      # yes = airplane mode keeps the radio daemon loaded: off -> ready in ~67 s instead of ~93 s
+WATCH=stop            # the safety rules: stop (a real fault switches the UE off; mere overload is only written down), log (write everything down only), off
+OLED=yes              # show state and IP address on the board's display
+
+# --- the board's network port as a home router ("CPE"). EXPERIMENTAL in v2.0: up to ~100 Mbit/s down + 40 up; a full-speed download can make the UE connect again
+CPE=off               # on = a device plugged into the port gets an address (DHCP) and reaches the internet through the UE. The port becomes a router only when no other network is on the
+                      # cable (the board asks first, ~9 s after every plug-in, and goes on looking); with a network on the cable it stays an ordinary port, as with off
+CPE_NET=192.168.50.1/24   # the router's own address (ssh from the device: xilinx@192.168.50.1). The devices get .100 to .199
+CPE_DNS=8.8.8.8,1.1.1.1   # the name servers the devices are told
+CPE_DEVICES=1         # so many machines may be on the cable; more = "this is a network", no router. A small switch with 3 PCs behind the port: 3
+
+LOG_LEVEL=info        # fixed
+DIAG=no               # yes = the test runs' extra logs (200 MB of memory)

@@ -1,0 +1,20 @@
+# ue20.service - connect the UE by itself after power-on. Installed but NOT enabled: "sudo ue20 boot on" (= START_AT_BOOT=yes) turns it on.
+[Unit]
+Description=Stand-alone 5G UE (ue20)
+# PYNQ's boot script loads a bitstream and the clocks; a second load at the same time hangs the board
+After=bootpy.service network.target systemd-timesyncd.service
+ConditionPathExists=/etc/ue20/ue20.conf
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=HOME=/root
+Environment=LC_ALL=C.UTF-8
+ExecStart=/opt/ue20/ue20 start --boot --wait 0
+ExecStop=/opt/ue20/ue20 stop
+TimeoutStartSec=900
+TimeoutStopSec=180
+KillMode=process
+
+[Install]
+WantedBy=multi-user.target

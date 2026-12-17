@@ -1,0 +1,18 @@
+# binaries: only in the release file rfsoc-ue-2.0-deploy.zip
+/release/
+/deploy/radio/*.bit
+/deploy/radio/*.hwh
+/deploy/ue20_pkg/ue/oaib_arm/
+/deploy/ue20_pkg/r5/*.elf
+/deploy/ue20_pkg/r5/*.dtbo
+/deploy/ue20_pkg/r5/r5s2_agent
+/deploy/ue20_pkg/cpe/xtables-legacy-multi
+/deploy/ue20_pkg/cpe/*.so.*
+/deploy/ue20_pkg/cpe/xtables/
+# tool output
+__pycache__/
+*.pyc
+.Xil/
+*.jou
+*.log
+*.str

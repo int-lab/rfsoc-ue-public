@@ -1,0 +1,46 @@
+{
+  "_comment": "Configuration of ue_radiod.py: these keys replace its defaults. board_* / host_*: addresses inside the frame headers on the DMA ring (no real network). tx_sample_advance: measured delay of the transmit path in samples, per sample rate. u9: set-up of the channel-processing cores.",
+  "board_mac": "02:0a:35:00:00:30",
+  "board_ip": "192.0.2.130",
+  "board_port": 50131,
+  "host_mac": "02:00:00:00:00:01",
+  "host_ip": "192.0.2.1",
+  "host_port": 50130,
+  "cap_port": 50134,
+  "carrier_mhz": 3700.02,
+  "lead_ns": 10000,
+  "lag_ns": 500,
+  "conv_delay_ticks": 35,
+  "pin_delay_ticks": 3,
+  "tx_sample_advance": {
+    "61440000": 58,
+    "122880000": 94
+  },
+  "dsa_db": 0,
+  "vop_ua": 40500,
+  "rx_gain_max": 110,
+  "mts_dac_target": 480,
+  "mts_adc_target": 360,
+  "retune_flag_check": "strict",
+  "ifft_sched": "uniform",
+  "rec_src_port": 50133,
+  "u9": {
+    "ms_div": 245760,
+    "ul_rec_words": 2,
+    "pl_base": 1073741824,
+    "pl_ring": 2097152,
+    "ldpc_pl_base": 0,
+    "wd_lim": 245760,
+    "sym_gap_margin": 64,
+    "pk_gap": 8,
+    "pdisp_en": 1,
+    "init": [
+      [
+        "ue_pdsch_dec_ctl",
+        "nctx",
+        33
+      ]
+    ],
+    "fack_en": 0
+  }
+}

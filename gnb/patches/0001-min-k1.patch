@@ -1,0 +1,140 @@
+--- a/openair2/GNB_APP/gnb_config.c
++++ b/openair2/GNB_APP/gnb_config.c
+@@ -25,6 +25,7 @@
+ #include "asn_internal.h"
+ #include "NR_MAC_gNB/nr_mac_gNB.h"
+ #include "NR_MAC_gNB/mac_proto.h"
++#include "NR_MAC_gNB/nr_min_k1.h"
+ #include "common/5g_platform_types.h"
+ #include "common/config/config_paramdesc.h"
+ #include "common/config/config_userapi.h"
+@@ -1774,6 +1775,9 @@
+        cell->min_grant_prb = new_min;
+       }
+       cell->identity_pm = *gpd(params, np, MACRLC_IDENTITY_PM)->u8ptr;
++      nr_mac_min_k1 = *gpd(params, np, MACRLC_MIN_K1)->iptr;
++      if (nr_mac_min_k1 > 0)
++        LOG_I(NR_MAC, "min_k1 %d: K1 floor (K1 list and ACK/NACK scheduling from %d slots, below or above min_rxtxtime; K2 floor unchanged)\n", nr_mac_min_k1, nr_mac_min_k1);
+       // PRB Blacklist
+       uint16_t prbbl[MAX_BWP_SIZE] = {0};
+       int num_ulprbbl = get_prb_blacklist(prbbl);
+--- a/openair2/GNB_APP/MACRLC_nr_paramdef.h
++++ b/openair2/GNB_APP/MACRLC_nr_paramdef.h
+@@ -55,6 +55,7 @@
+ #define MACRLC_PUCCH_RSSI_THRESHOLD          "pucch_RSSI_Threshold"
+ #define MACRLC_STATS_MAX_UE                  "stats_max_ue"
+ #define MACRLC_SPATIAL_STREAM_IDX            "spatial_stream_index"
++#define MACRLC_MIN_K1                        "min_k1"
+ 
+ #define HLP_MACRLC_UL_PRBBLACK "SNR threshold to decide whether a PRB will be blacklisted or not"
+ #define HLP_MACRLC_DL_BLER_UP "Upper threshold of BLER to decrease DL MCS"
+@@ -77,6 +78,7 @@
+ #define HLP_MACRLC_PUCCH_RSSI_THRESHOLD "Limits PUCCH TPC commands based on RSSI to prevent ADC railing. Value range [-1280, 0], unit 0.1 dBm/dBFS"
+ #define HLP_MACRLC_STATS_MAX_UE "Maximum number of UEs before disabling periodical output (0 to disable)"
+ #define HLP_MACRLC_SPATIAL_STREAM_INDEX "Array of RU antenna ports / eAxCIDs to be used by L1. This may only be applicable for MU-MIMO. Value range [0, 15]"
++#define HLP_MACRLC_MIN_K1 "Smallest K1 (PDSCH to HARQ-ACK, slots), below or above gNBs.min_rxtxtime, which stays the K2 floor; 0 = min_rxtxtime"
+ 
+ /*-------------------------------------------------------------------------------------------------------------------------------------------------------*/
+ /*                                            MacRLC  configuration parameters                                                                           */
+@@ -127,6 +129,8 @@
+   {MACRLC_STATS_MAX_UE,                HLP_MACRLC_STATS_MAX_UE,  0, .iptr=NULL,   .defintval=8,               TYPE_INT,     0}, \
+   {MACRLC_SPATIAL_STREAM_IDX,          HLP_MACRLC_SPATIAL_STREAM_INDEX, \
+                                                                                0, .uptr=NULL,   .defintarrayval=0,          TYPE_INTARRAY,0}, \
++  {MACRLC_MIN_K1,                      HLP_MACRLC_MIN_K1, \
++                                                                               0, .iptr=NULL,   .defintval=0,               TYPE_INT,     0}, \
+ }
+ // clang-format off
+ 
+@@ -174,6 +178,7 @@
+   { .s2 =  { config_check_intrange, {-1280, 0}} }, /* PUCCH RSSI threshold range */ \
+   { .s5 = { NULL } }, \
+   { .s2 = { NULL } }, /* Spatial stream index */ \
++  { .s2 = { config_check_intrange, {0, 15} } }, /* min K1 */ \
+ }
+ 
+ /*---------------------------------------------------------------------------------------------------------------------------------------------------------*/
+--- a/openair2/LAYER2/NR_MAC_gNB/gNB_scheduler_uci.c
++++ b/openair2/LAYER2/NR_MAC_gNB/gNB_scheduler_uci.c
+@@ -12,6 +12,7 @@
+ #include <softmodem-common.h>
+ #include "NR_MAC_gNB/nr_mac_gNB.h"
+ #include "NR_MAC_gNB/mac_proto.h"
++#include "nr_min_k1.h"
+ #include "common/ran_context.h"
+ #include "common/utils/T/T.h"
+ #include "common/utils/nr/nr_common.h"
+@@ -1182,6 +1183,8 @@
+ }
+ 
+ // this function returns an index to NR_sched_pucch structure
++int nr_mac_min_k1 = 0; /* MACRLCs.min_k1 (nr_min_k1.h) */
++
+ // if the function returns -1 it was not possible to schedule acknack
+ int nr_acknack_scheduling(nr_cell_sched_t *cell,
+                           NR_UE_info_t *UE,
+@@ -1195,7 +1198,7 @@
+    * called often, don't try to lock every time */
+   const NR_ServingCellConfigCommon_t *scc = cell->common_channels.ServingCellConfigCommon;
+   const int NTN_gNB_Koffset = get_NTN_Koffset(scc);
+-  const int minfbtime = cell->radio_config.minRXTXTIME + NTN_gNB_Koffset;
++  const int minfbtime = nr_mac_eff_min_k1(cell->radio_config.minRXTXTIME) + NTN_gNB_Koffset; /* MACRLCs.min_k1 (nr_min_k1.h) */
+   const NR_UE_UL_BWP_t *ul_bwp = &UE->current_UL_BWP;
+   const frame_structure_t *fs = &cell->frame_structure;
+   const int n_slots_frame = fs->numb_slots_frame;
+--- a/openair2/LAYER2/NR_MAC_gNB/nr_min_k1.h
++++ b/openair2/LAYER2/NR_MAC_gNB/nr_min_k1.h
+@@ -0,0 +1,26 @@
++/*
++ * SPDX-License-Identifier: LicenseRef-CSSL-1.0
++ * Added to OpenAirInterface v3.0.0 by the RFSoC UE project.
++ *
++ * The K1 floor of the cell (PDSCH -> HARQ-ACK, MACRLCs.min_k1), separate from min_rxtxtime.
++ * OAI uses gNBs.min_rxtxtime both as the smallest K1 (the dl-DataToUL-ACK list and the ACK/NACK scheduler's floor)
++ * and as K2 (the PUSCH TDA list, SRS offsets, measurement gaps). With MACRLCs.min_k1 = k > 0 the K1 list is k .. k+7 and
++ * no PDSCH (Msg4 included) gets its HARQ-ACK earlier than k slots later; everything K2-related keeps min_rxtxtime.
++ * min_k1 = 0 (the default) or = min_rxtxtime changes nothing.
++ * Limit: a common DCI 1_0 (Msg4) has the fixed K1 values 1 .. 8 (TS 38.213 9.2.3), so every DL slot finds an UL slot in
++ * k .. 8 only up to k = 5 in DDDSU (above, Msg4 waits for a DL slot that does). Not handled: measurement gaps
++ * (create_measgap_config counts min_rxtxtime only).
++ */
++#ifndef NR_MIN_K1_H
++#define NR_MIN_K1_H
++
++/// MACRLCs.min_k1 (0 = off), set by the config reader
++extern int nr_mac_min_k1;
++
++/// the smallest K1 the DU signals and schedules, given min_rxtxtime
++static inline int nr_mac_eff_min_k1(int min_rxtxtime)
++{
++  return nr_mac_min_k1 > 0 ? nr_mac_min_k1 : min_rxtxtime;
++}
++
++#endif
+--- a/openair2/LAYER2/NR_MAC_gNB/nr_radio_config.c
++++ b/openair2/LAYER2/NR_MAC_gNB/nr_radio_config.c
+@@ -3,6 +3,7 @@
+  */
+ 
+ #include "nr_radio_config.h"
++#include "nr_min_k1.h"
+ 
+ #include <endian.h>
+ #include <stdio.h>
+@@ -1935,7 +1936,7 @@
+   config_pucch_resset1(scc, pucch_Config, uid, curr_bwp, uecap, &configuration->pdsch_AntennaPorts);
+   set_pucch_power_config(pucch_Config);
+   scheduling_request_config(cell, pucch_Config, ubwp->bwp_Common->genericParameters.subcarrierSpacing);
+-  set_dl_DataToUL_ACK(pucch_Config, configuration->minRXTXTIME);
++  set_dl_DataToUL_ACK(pucch_Config, nr_mac_eff_min_k1(configuration->minRXTXTIME)); /* MACRLCs.min_k1 */
+   ubwp->bwp_Dedicated->pusch_Config = config_pusch(configuration, scc, uecap);
+ 
+   ubwp->bwp_Dedicated->srs_Config = get_config_srs(scc,
+@@ -3406,7 +3407,7 @@
+                                                 configuration->do_SRS);
+ 
+   scheduling_request_config(cell, pucch_Config, scc->uplinkConfigCommon->initialUplinkBWP->genericParameters.subcarrierSpacing);
+-  set_dl_DataToUL_ACK(pucch_Config, configuration->minRXTXTIME);
++  set_dl_DataToUL_ACK(pucch_Config, nr_mac_eff_min_k1(configuration->minRXTXTIME)); /* MACRLCs.min_k1 */
+   return initialUplinkBWP;
+ }
+ 
