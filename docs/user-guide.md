@@ -19,7 +19,7 @@ One command, `ue20`, does everything: connect, airplane mode, settings, status. 
 - **How much it carries:** up to 200 Mbit/s down + 40 up at the same time (tested for 10 minutes). From about 275 + 40 on it loses the connection and comes back by itself in ~2 min. TCP at full speed both ways at once runs, but the uplink may get little. More: [results.md](results.md).
 - To use the link, send traffic through the interface `oaitun_ue1`, for example `ping -I oaitun_ue1 <server>`.
 
-**Change a setting:** one value with `sudo ue20 config set DNN internet`. For the secrets type only `sudo ue20 config set KEY` or `sudo ue20 config set OPC`; it then asks for the value. Look with `sudo ue20 config show` (secrets hidden), check with `sudo ue20 config check`.
+**Change a setting:** one value with `sudo ue20 config set DNN internet` (this needs the settings file: on a new installation run `sudo ue20 config edit` once first). For the secrets type only `sudo ue20 config set KEY` or `sudo ue20 config set OPC`; it then asks for the value. Look with `sudo ue20 config show` (secrets hidden), check with `sudo ue20 config check`.
 A change takes effect at the next connect: `sudo ue20 airplane on`, then `sudo ue20 airplane off`.
 
 **Connect by itself after power-on:** `sudo ue20 boot on`; back: `sudo ue20 boot off`. READY about 4 minutes after the power comes on.
@@ -97,6 +97,15 @@ A PC plugged into the board's network port gets an address by itself and reaches
 - Back: `sudo ue20 config set CPE off` (next connect). Or plug in a normal network: the port is an ordinary one again within ~30 s.
 - **Experimental in this version: use it only up to about 100 Mbit/s down and 40 up.** There is no speed limit inside, and an ordinary large download runs as fast as it can: that can make the UE connect again (~2 min without a connection).
 - Tested: 100 down + 40 up at the same time for 60 s with 0 packets lost. More is too much for the board's processor: 150 + 40, 200 + 40 and a full-speed TCP download made `ue20` start the UE again. On a cable with another DHCP server the port stayed an ordinary one, as it should.
+
+### Measuring the speed on the board
+The UE's real-time work runs on CPUs 1 to 3. A test program on the board itself, such as `iperf3` (not part of the package), must stay on **CPU 0** and needs a larger UDP receive buffer, otherwise it competes with the UE and drops packets that the radio delivered:
+```
+sudo sh -c 'echo 4194304 > /proc/sys/net/core/rmem_default'      # 4 MB; the default (212992) holds only ~9 ms at 200 Mbit/s
+taskset -c 0 iperf3 -c <server> --bind-dev oaitun_ue1 -R -u -b 200M -l 1200 -t 60     # downlink; without -R: uplink
+```
+`--bind-dev oaitun_ue1` needs root (`sudo`). Set the buffer back afterwards (`212992`) or reboot. Drops by a full receive buffer show as `RcvbufErrors` in `/proc/net/snmp`: they are the test program's, not the UE's.
+With this, our board kept 200 Mbit/s down and 40 Mbit/s up at the same time for 60 s without a lost packet (see [results.md](results.md)).
 
 ## 6. Update, go back, remove
 - New version: `sudo ue20 stop`, unpack the new package, `sudo bash install.sh radio`, `sudo bash install.sh ue20`.

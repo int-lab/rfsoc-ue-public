@@ -45,6 +45,6 @@ eb1053b84b17d656edfbe0e6516243c5  ./ue/oaib_arm/libconfig.so.9
 87de85bad2577fd15790c6f787221e2e  ./ue/oaib_arm/libsctp.so.1
 e38b7b22c12e7105211dda3e98cd9bf3  ./ue/oaib_arm/nr-uesoftmodem
 aae269994aede0a4476ea1b0a9023ed8  ./ue/uecap_ports1.xml
-a5c4c8870a161ab72501ac9a47e98ec6  ./ue20
+a644c989b6d4924826368d9591a4297b  ./ue20
 550bdd18cca3c3194dbcc36cd3259263  ./ue20.conf.example
 7cc2c8ea71826993ab3b537e3695b703  ./ue20.service

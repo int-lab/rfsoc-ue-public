@@ -2,6 +2,8 @@
 
 Details will be in the paper.
 
+![The board: FPGA fabric, R5 and A53, with the gNB over the air and the 10 MHz reference](figures/architecture.png)
+
 ## Three kinds of processors
 The rule: the shorter the deadline, the closer to the antenna.
 
@@ -31,6 +33,8 @@ The rule: the shorter the deadline, the closer to the antenna.
 ```
 
 ## Which function runs where
+![Which function runs on the fabric, the R5 and the A53](figures/partition.png)
+
 | Function | Fabric | R5 | A53 |
 |---|---|---|---|
 | Radio, sampling, FFT / IFFT | yes | | |

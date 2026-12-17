@@ -151,7 +151,7 @@ It runs the check again and then prints:
 the R5's memory regions are in /tmp/tmp.xxxxxxxxxx
 install: boot entry r5f is the default now (the old file: /boot/extlinux/extlinux.conf.stock). In force after a reboot. Do not switch the power off within the next 10 seconds.
 install: bitstream and radio daemon are in /home/xilinx/ue_20a
-installed in /opt/ue20 (the one before: /opt/ue20.prev). Connect at power-on: no. Settings: none yet -> ue20 config edit
+installed in /opt/ue20 (the one before: none (first installation)). Connect at power-on: no. Settings: none yet -> ue20 config edit
 
 install: done. Next: sudo reboot; then sudo ue20 config edit; then sudo ue20 start
 ```
@@ -226,8 +226,9 @@ sudo ue20 start
 | 45 s | `ue20: radio daemon up (ue_20bc, 100 MHz)`, then `ue20: R5 up` |
 | 50 s | `ue20: WARNING no start tables for 100 MHz yet ...`: **normal at the first start.** The UE learns now how your gNB grants uplink slots and keeps that for the next start |
 | 50 s | `ue20: STATE SEARCHING 100 MHz: the first search takes ~30 s` |
-| 90 s | `ue20: STATE ATTACHED <IP address> 100 MHz after 36 s; the R5 takes over in ~30 s` |
-| 110 to 130 s | `ue20: STATE READY <IP address> 100 MHz: the fabric sends the uplink, the R5 the downlink jobs; ...` |
+| 100 to 130 s | `ue20: READY <IP address> 100 MHz: the fabric sends the uplink, the R5 the downlink jobs; ...` |
+
+In between, the UE is attached but not yet at full speed: `sudo ue20 status` and the display show `ATTACHED` for about 30 s; `ue20 start` itself prints only the `READY` line.
 
 In the first minutes after a power-on it starts later: it waits until PYNQ's own start script has finished.
 If the command ends with `not ready after 240 s, it goes on in the background`, it is still searching: `sudo ue20 status`.
@@ -245,3 +246,4 @@ Leave the network: `sudo ue20 stop` (15 s). Expected: `the transmitter is off (c
 Switch the board off: `sudo ue20 poweroff`, wait until the display says `SHUTTING DOWN` and 10 seconds more, then the power switch.
 
 If it does not get this far: [user-guide.md](user-guide.md), section "If something is wrong".
+To measure the speed with a test program on the board itself, see [user-guide.md](user-guide.md), section "Measuring the speed on the board".

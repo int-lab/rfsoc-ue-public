@@ -8,6 +8,8 @@ control runs on the board's real-time cores (Cortex-R5), and the protocol stack 
 
 It is made for research on 5G networks where a real UE is needed that can be opened, measured and changed.
 
+![Architecture: FPGA fabric, R5 and A53 on one board](docs/figures/architecture.png)
+
 ## Key features
 - 5G standalone (SA), band n78, 30 kHz, **100 MHz and 40 MHz** (found automatically), one transmit and one receive antenna
 - **all physical-layer work of every slot in the fabric**: FFT, control-channel search, data channel with the hard LDPC decoder (SD-FEC), HARQ combining, uplink data, control and
@@ -18,7 +20,7 @@ It is made for research on 5G networks where a real UE is needed that can be ope
 - optional router mode: a PC on the board's network port reaches the internet through the UE (experimental)
 
 ## Results
-Over the air, OAI gNB with a commercial O-RAN radio unit, 100 MHz if not said otherwise, one antenna each way. Details, conditions and limits: [docs/results.md](docs/results.md).
+Over the air, OAI gNB with a commercial O-RAN radio unit, 100 MHz if not said otherwise, one antenna each way. Details, conditions, limits and a comparison with a commercial phone and OAI's software UE on a USRP X300: [docs/results.md](docs/results.md).
 
 | | Down | Up |
 |---|---|---|
