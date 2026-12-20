@@ -10,7 +10,7 @@ It is made for research on 5G networks where a real UE is needed that can be ope
 
 ![RFSoC-UE architecture](docs/figures/architecture.png)
 
-*RFSoC-UE architecture. The programmable logic (PL) runs the physical layer of every slot, from the RF converters to the decoded block and back. The Cortex-R5 parses each downlink control message and dispatches the downlink jobs over DMA ring R; the Cortex-A53 runs OAI's MAC and upper layers and exchanges payloads and control with the PL over DMA ring A.*
+*RFSoC-UE architecture. The programmable logic (PL) runs the physical layer of every slot, from the RF converters to the decoded block and back. The Cortex-R5 parses each downlink control message and dispatches the downlink jobs over DMA ring S; the Cortex-A53 runs OAI's MAC and upper layers and exchanges payloads and control with the PL over DMA ring A.*
 
 ## Key features
 - 5G standalone (SA), band n78, 30 kHz, **100 MHz and 40 MHz** (found automatically), one transmit and one receive antenna
