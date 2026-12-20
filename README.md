@@ -1,6 +1,6 @@
-# RFSoC UE: a 5G phone's modem on one FPGA board
+# RFSoC-UE: An Open-Source Self-Contained 5G UE
 
-RFSoC UE is a complete 5G NR user equipment (UE) on **one AMD RFSoC 4x2 board**. No PC is needed while it runs. The physical-layer work of every slot runs in the FPGA fabric, the per-slot
+RFSoC-UE is a complete 5G NR user equipment (UE) on **one AMD RFSoC 4x2 board**. No PC is needed while it runs. The physical-layer work of every slot runs in the FPGA fabric, the per-slot
 control runs on the board's real-time cores (Cortex-R5), and the protocol stack of [OpenAirInterface](https://openairinterface.org) (OAI) v3.0.0 runs on its ARM cores
 (Cortex-A53) under normal Linux. One command connects it to a 5G network: `sudo ue20 start`.
 
@@ -8,7 +8,9 @@ control runs on the board's real-time cores (Cortex-R5), and the protocol stack 
 
 It is made for research on 5G networks where a real UE is needed that can be opened, measured and changed.
 
-![Architecture: FPGA fabric, R5 and A53 on one board](docs/figures/architecture.png)
+![RFSoC-UE architecture](docs/figures/architecture.png)
+
+*RFSoC-UE architecture. The programmable logic (PL) runs the physical layer of every slot, from the RF converters to the decoded block and back. The Cortex-R5 parses each downlink control message and dispatches the downlink jobs over DMA ring R; the Cortex-A53 runs OAI's MAC and upper layers and exchanges payloads and control with the PL over DMA ring A.*
 
 ## Key features
 - 5G standalone (SA), band n78, 30 kHz, **100 MHz and 40 MHz** (found automatically), one transmit and one receive antenna
@@ -39,18 +41,13 @@ From the start command to "ready": about 2 minutes. Idle round-trip time to a se
 - Router mode: up to about 100 + 40 Mbit/s.
 
 ## How it is built
-```
-            antennas
-               |
-  +------------v-------------------------------- one RFSoC 4x2 board ---+
-  |  RF converters   <- 10 MHz reference                                |
-  |  FPGA fabric     physical layer of every slot, ACK bits             |
-  |       | DMA rings                                                   |
-  |  Cortex-R5       downlink jobs of every slot                        |
-  |  Cortex-A53      OAI: first cell search, broadcast, received power, |
-  |                  MAC, RLC, PDCP, RRC, NAS, SIM; Linux; ue20         |
-  +---------------------------------------------------------------------+
-```
+| Part | Role |
+|---|---|
+| RF data converters | sampling at the antenna, locked to an external 10 MHz reference |
+| Programmable logic (PL) | the physical layer of every slot: OFDM, control-channel decoding, PDSCH with HARQ combining and the hard LDPC decoder, PUCCH, and the uplink data block itself (MAC PDU assembly, LDPC encoding, mapping) |
+| Cortex-R5, bare metal | per-slot control: control-channel search setup, DCI parsing and downlink job dispatch |
+| Cortex-A53, Linux | OAI: first cell search, broadcast information, received power, MAC, RLC, PDCP, RRC, NAS, SIM; the `ue20` command and IP applications |
+
 More: [docs/architecture.md](docs/architecture.md).
 
 ## Quick start
@@ -78,7 +75,17 @@ Step by step, with wiring and expected output: [docs/getting-started.md](docs/ge
 The board transmits without an output filter. Use it in a shielded room or with cables and attenuators, or with a licence for the frequency.
 
 ## Citation
-If you use this work, please cite it: [CITATION.cff](CITATION.cff). A paper is in preparation.
+If you use RFSoC-UE in your research, please cite:
+
+```bibtex
+@misc{liu2026rfsocue,
+  title        = {{RFSoC-UE}: An Open-Source Self-Contained {5G} {UE}},
+  author       = {Liu, Qiang},
+  year         = {2026},
+  howpublished = {\url{https://github.com/int-lab/rfsoc-ue-public}},
+  note         = {Software release v2.0; paper in preparation}
+}
+```
 
 ## Licence
 Our own work: Apache License 2.0 ([LICENSE](LICENSE)). The files and programs that come from OpenAirInterface stay under its licence, CSSL v1.0, **whose free patent licence covers

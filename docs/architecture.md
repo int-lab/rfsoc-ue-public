@@ -2,7 +2,7 @@
 
 Details will be in the paper.
 
-![The board: FPGA fabric, R5 and A53, with the gNB over the air and the 10 MHz reference](figures/architecture.png)
+![RFSoC-UE architecture: PL, R5 and A53 with DMA rings R and A](figures/architecture.png)
 
 ## Three kinds of processors
 The rule: the shorter the deadline, the closer to the antenna.
@@ -52,6 +52,8 @@ The rule: the shorter the deadline, the closer to the antenna.
 | Frequency offset | applied | | measured once after the cell search |
 
 ## Two time-critical paths
+![The two time-critical paths: (a) downlink grid capture during control decoding, (b) uplink payload staging before the grant](figures/time_critical_paths.png)
+
 - **Acknowledgement.** The fabric checks each decoded block and writes the result into the prepared control channel just before it is sent. If a block is not decoded in time,
   it sends "not received".
 - **Uplink data.** The A53 places waiting data in the fabric's memory ahead of time. When a grant arrives, the fabric builds the MAC block, with OAI's own packing rules,

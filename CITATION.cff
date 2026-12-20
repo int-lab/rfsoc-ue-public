@@ -16,3 +16,13 @@ keywords:
   - FPGA
   - SD-FEC
   - OpenAirInterface
+preferred-citation:
+  type: generic
+  title: "RFSoC-UE: An Open-Source Self-Contained 5G UE"
+  authors:
+    - family-names: Liu
+      given-names: Qiang
+      affiliation: University of Nebraska-Lincoln
+  year: 2026
+  url: "https://github.com/int-lab/rfsoc-ue-public"
+  notes: "Software release v2.0; paper in preparation"
