@@ -2,7 +2,7 @@
 
 RFSoC-UE is a complete 5G NR user equipment (UE) on **one AMD RFSoC 4x2 board**. No PC is needed while it runs. The physical-layer work of every slot runs in the FPGA fabric, the per-slot
 control runs on the board's real-time cores (Cortex-R5), and the protocol stack of [OpenAirInterface](https://openairinterface.org) (OAI) v3.0.0 runs on its ARM cores
-(Cortex-A53) under normal Linux. One command connects it to a 5G network: `sudo ue20 start`.
+(Cortex-A53) under normal Linux. One command connects it to a 5G network: `sudo ue20 start`. See the [RFSoC-UE Paper (PDF)](docs/RFSoC-UE.pdf) for full evaluation details, or download ready-to-deploy board archives from [GitHub Releases](https://github.com/int-lab/rfsoc-ue-public/releases).
 
 **Author:** Qiang Liu, University of Nebraska-Lincoln
 
